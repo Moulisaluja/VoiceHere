@@ -33,4 +33,4 @@ Thumbs.db
 # Distribution / packaging
 dist/
 build/
-*.egg-info/
+*.egg-info/.venv/
