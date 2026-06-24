@@ -227,4 +227,7 @@ async def root():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    from config import PORT
+    # In production, Railway starts the app via Procfile using $PORT env var.
+    # This block only runs when you do `python main.py` locally.
+    uvicorn.run(app, host="0.0.0.0", port=PORT)
