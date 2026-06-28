@@ -177,54 +177,42 @@ class ShopifyUnavailableError(ShopifyAPIError):
 # ============================================================================
 def extract_order_number(text: str) -> str | None:
     """
-    Extract alphanumeric order number from caller's speech.
-    Requires minimum 8 characters to avoid partial matches.
-    
+    Extract the last 4 digits of an order number from caller's speech.
+    Only accepts numeric input — rejects alphanumeric to force clean lookup.
+
     Handles:
-    - Spoken letters + numbers: "p t s d three five six zero" → "PTSD3560"
-    - Direct alphanumeric: "PTSD3560"
-    - NATO alphabet: "papa tango sierra delta three five six zero"
+    - Spoken digits: "three five six zero" → "3560"
+    - Direct digits: "3560"
+    - Rejects: "PTSD3560", "p t s d", any letters mixed in
     """
     if not text:
         return None
 
-    # Word-to-digit mapping
     word_to_digit = {
         "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
         "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
     }
 
-    # NATO alphabet
-    nato_to_letter = {
-        "alpha": "A", "bravo": "B", "charlie": "C", "delta": "D",
-        "echo": "E", "foxtrot": "F", "golf": "G", "hotel": "H",
-        "india": "I", "juliet": "J", "kilo": "K", "lima": "L",
-        "mike": "M", "november": "N", "oscar": "O", "papa": "P",
-        "quebec": "Q", "romeo": "R", "sierra": "S", "tango": "T",
-        "uniform": "U", "victor": "V", "whiskey": "W", "xray": "X",
-        "yankee": "Y", "zulu": "Z"
-    }
-
-    # Filler words to skip
     filler = {
         "my", "order", "number", "is", "it", "the", "please", "sure",
         "okay", "yeah", "and", "with", "for", "a", "an", "no", "so",
-        "i", "me", "to", "of", "hi", "hello", "its", "that"
+        "i", "me", "to", "of", "hi", "hello", "its", "that", "digits",
+        "last", "four", "digit", "are", "just"
     }
 
     text_lower = text.lower().strip()
 
-    # First: direct alphanumeric already in text e.g. "PTSD3560"
-    direct_match = re.search(r'\b([A-Za-z]{2,6}\d{3,7})\b', text)
+    # First: direct 4-digit number already in text e.g. "3560"
+    direct_match = re.search(r'\b(\d{4})\b', text_lower)
     if direct_match:
-        result = direct_match.group(1).upper()
-        if len(result) >= 8:
-            logger.info(f"[extract_order] Direct match: {result}")
-            return result
+        result = direct_match.group(1)
+        logger.info(f"[extract_order] Direct 4-digit match: {result}")
+        return result
 
-    # Second: reconstruct from spoken tokens
+    # Second: reconstruct from spoken digit words
     tokens = text_lower.split()
     reconstructed = []
+    found_letter = False
 
     for token in tokens:
         token_clean = token.strip(".,!?")
@@ -232,44 +220,47 @@ def extract_order_number(text: str) -> str | None:
             continue
         if token_clean in word_to_digit:
             reconstructed.append(word_to_digit[token_clean])
-        elif token_clean in nato_to_letter:
-            reconstructed.append(nato_to_letter[token_clean])
-        elif len(token_clean) == 1 and token_clean.isalpha():
-            reconstructed.append(token_clean.upper())
         elif token_clean.isdigit():
             reconstructed.append(token_clean)
+        elif len(token_clean) == 1 and token_clean.isalpha():
+            # Single letter detected — caller is still spelling letters
+            found_letter = True
+            break
+        elif token_clean.isalpha() and token_clean not in filler:
+            # Multi-letter word that isn't a digit word or filler
+            # Could be a letter being spelled or a word — mark as letter
+            found_letter = True
+            break
+
+    # If any letters found, return None — force agent to ask for digits only
+    if found_letter:
+        logger.info(f"[extract_order] Letters detected in input, rejecting: {text}")
+        return None
 
     if reconstructed:
         result = "".join(reconstructed)
-        has_letter = any(c.isalpha() for c in result)
-        has_digit = any(c.isdigit() for c in result)
-
-        # CRITICAL: only return if complete order number length reached
-        if has_letter and has_digit and len(result) >= 8:
-            logger.info(f"[extract_order] Reconstructed: {result}")
+        # Only return if exactly 4 digits
+        if len(result) == 4 and result.isdigit():
+            logger.info(f"[extract_order] Reconstructed 4-digit: {result}")
             return result
-        else:
-            logger.info(f"[extract_order] Incomplete ({len(result)} chars), skipping: {result}")
-            return None
-
-    # Pure numeric fallback
-    numeric_match = re.search(r'\b(\d{4,7})\b', text_lower)
-    if numeric_match:
-        return numeric_match.group(1)
+        elif len(result) > 4:
+            # Take last 4 digits if more were spoken
+            result = result[-4:]
+            logger.info(f"[extract_order] Trimmed to last 4 digits: {result}")
+            return result
 
     return None
-
 # ============================================================================
 # BUSINESS FUNCTIONS — what llm.py actually calls
 # ============================================================================
 
-async def get_order_by_name(order_number: str) -> str:
+async def get_order_by_name(order_suffix: str) -> str:
     """
-    Look up an order by its order number (e.g. "1045" → searches for "#1045").
-    Returns a natural language string suitable for the LLM to relay to the caller.
+    Look up an order by its last 4 digits.
+    Searches recent orders and matches by suffix since we only have partial ID.
 
     Args:
-        order_number: The numeric order number extracted from caller's speech
+        order_suffix: Last 4 digits of order number e.g. "3560"
 
     Returns:
         Human-readable order status string
@@ -278,33 +269,46 @@ async def get_order_by_name(order_number: str) -> str:
         return "Order lookup is not available right now."
 
     try:
+        # Fetch recent orders and match by suffix
+        # Shopify doesn't support suffix search directly so we fetch recent ones
         data = await _get("/orders.json", params={
-            "name": f"#{order_number}",
             "status": "any",
-            "limit": 1
+            "limit": 50  # fetch enough to find a suffix match
         })
 
         orders = data.get("orders", [])
         if not orders:
-            return f"I could not find an order with number {order_number}. Could you double-check the number?"
+            return f"I could not find any order ending in {order_suffix}."
 
-        order = orders[0]
-        order_name = order.get("name", f"#{order_number}")
+        # Match orders whose name ends with the 4-digit suffix
+        matches = [
+            o for o in orders
+            if str(o.get("name", "")).strip().lstrip("#").endswith(order_suffix)
+        ]
+
+        if not matches:
+            return (
+                f"I could not find an order ending in {order_suffix} in our system. "
+                "Could you double-check those last 4 digits?"
+            )
+
+        # If multiple matches, take the most recent
+        order = matches[0]
+        order_name = order.get("name", f"ending in {order_suffix}")
         financial = order.get("financial_status", "unknown")
         fulfillment = order.get("fulfillment_status") or "being processed"
-        created = order.get("created_at", "")[:10]  # just the date part
+        created = order.get("created_at", "")[:10]
 
-        # Build a natural sentence for the LLM to use
         status_text = (
             f"Order {order_name} was placed on {created}. "
             f"Payment status is {financial}. "
             f"Fulfillment status is {fulfillment}."
         )
-        logger.info(f"[Shopify] Order {order_name} found: {fulfillment}")
+        logger.info(f"[Shopify] Order {order_name} found via suffix {order_suffix}: {fulfillment}")
         return status_text
 
     except ShopifyNotFoundError:
-        return f"I could not find order {order_number} in our system."
+        return f"I could not find any order ending in {order_suffix}."
     except ShopifyAuthError as e:
         logger.error(f"[Shopify] Auth error: {e}")
         return "I am having trouble accessing order information right now."
@@ -314,7 +318,6 @@ async def get_order_by_name(order_number: str) -> str:
     except Exception as e:
         logger.error(f"[Shopify] Unexpected error: {e}")
         return "I could not retrieve the order details right now."
-
 
 async def find_orders_by_email(email: str) -> str:
     """
