@@ -45,6 +45,9 @@ import json
 import base64
 import logging
 from config import get_config_keys, SERVER_URL
+from stt import DeepgramSTT
+from tts import text_to_speech
+from llm import get_llm_response, is_escalation_request, GREETING
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -151,60 +154,88 @@ async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
 async def media_stream(websocket: WebSocket):
     """
     WebSocket endpoint for bidirectional audio streaming with Plivo.
-    
-    Plivo sends JSON messages with event types:
-    - "start": Call connected, contains callId and metadata
-    - "media": Audio chunk from caller (base64-encoded mulaw)
-    - "stop": Call ended
-    
-    We echo the audio back to the caller for testing.
-    Next phase will add STT/LLM/TTS here.
+    Phase 3-5: STT → LLM → TTS pipeline.
     """
     await websocket.accept()
+
+    # Per-call state — never shared between calls
     call_id = None
-    
+    conversation_history = []
+
+    # Initialise STT with a callback that runs the full LLM → TTS pipeline
+    async def on_transcript(transcript: str):
+        """Called by Deepgram STT when caller finishes speaking."""
+
+        # Check for escalation first
+        if is_escalation_request(transcript):
+            logger.info(f"[ESCALATE] Caller requested human: {transcript}")
+            escalation_text = "Let me connect you to our support team, please hold for a moment."
+            audio = await text_to_speech(escalation_text)
+            if audio:
+                await send_audio_to_caller(websocket, audio)
+            await websocket.close()
+            return
+
+        # Get LLM response
+        response_text = await get_llm_response(transcript, conversation_history)
+
+        # Convert to speech and send back to caller
+        audio = await text_to_speech(response_text)
+        if audio:
+            await send_audio_to_caller(websocket, audio)
+
+    stt = DeepgramSTT(on_transcript=on_transcript)
+
     try:
-        while True:
-            # Receive JSON message from Plivo
-            data = await websocket.receive_text()
-            message = json.loads(data)
-            event = message.get("event")
-            
-            # ===== START EVENT =====
-            if event == "start":
-                call_id = message.get("callId")
-                stream_id = message.get("streamId")
-                logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
-            
-            # ===== MEDIA EVENT (Audio from caller) =====
-            elif event == "media":
-                # Decode base64 audio from Plivo
-                audio_base64 = message.get("media")
-                audio_bytes = base64.b64decode(audio_base64)
-                
-                logger.info(f"Received audio chunk: {len(audio_bytes)} bytes")
-                
-                # PHASE 2 (THIS PHASE): Echo the audio back for testing
-                # PHASE 3: Replace with STT → LLM → TTS
-                await send_audio_to_caller(websocket, audio_bytes)
-            
-            # ===== STOP EVENT =====
-            elif event == "stop":
-                logger.info(f"✓ Call ended - Call ID: {call_id}")
-                break
-    
+        # Connect to Deepgram STT
+        await stt.connect()
+
+        # Send greeting immediately when call starts
+        greeting_audio = await text_to_speech(GREETING)
+        if greeting_audio:
+            await send_audio_to_caller(websocket, greeting_audio)
+            logger.info(f"[TTS] Greeting sent to caller")
+
+        import asyncio
+
+        async def receive_from_plivo():
+            """Receive audio from Plivo and forward to Deepgram."""
+            nonlocal call_id
+            while True:
+                data = await websocket.receive_text()
+                message = json.loads(data)
+                event = message.get("event")
+
+                if event == "start":
+                    call_id = message.get("callId")
+                    logger.info(f"✓ Call started - Call ID: {call_id}")
+
+                elif event == "media":
+                    audio_base64 = message.get("media")
+                    if audio_base64:
+                        audio_bytes = base64.b64decode(audio_base64)
+                        await stt.send_audio(audio_bytes)
+
+                elif event == "stop":
+                    logger.info(f"✓ Call ended - Call ID: {call_id}")
+                    break
+
+        # Run Plivo receiver and Deepgram transcript listener concurrently
+        await asyncio.gather(
+            receive_from_plivo(),
+            stt.receive_transcripts()
+        )
+
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
-    except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse JSON: {e}")
     except Exception as e:
         logger.error(f"Error in media stream: {e}")
     finally:
+        await stt.close()
         try:
             await websocket.close()
         except Exception:
             pass
-
 
 # ============================================================================
 # ROOT ROUTE (for reference)
