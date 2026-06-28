@@ -10,12 +10,8 @@ from config import DEEPGRAM_API_KEY
 
 logger = logging.getLogger(__name__)
 
-DEEPGRAM_TTS_URL = (
-    "https://api.speech.deepgram.com/v1/speak"
-    "?model=aura-asteria-en"
-    "&encoding=mulaw"
-    "&sample_rate=8000"
-)
+# Fixed string concatenation layout to prevent URL/DNS lookup parsing issues
+DEEPGRAM_TTS_URL = "https://api.speech.deepgram.com/v1/speak?model=aura-asteria-en&encoding=mulaw&sample_rate=8000"
 
 # Simple cache for repeated phrases (e.g. greeting)
 # Max 50 entries — oldest evicted when full

@@ -1,42 +1,6 @@
 """
 VoiceHere - AI-Powered Voice Agent for E-commerce
 FastAPI server with Plivo telephony integration.
-
-PHASE 2: Plivo Telephony Integration & Audio Echo Testing
-
-HOW TO RUN:
------------
-1. Activate venv:
-   source venv/bin/activate
-
-2. Start the server:
-   python main.py
-   OR with auto-reload during development:
-   uvicorn main:app --reload --port 8000
-
-3. Test health endpoint in another terminal:
-   curl http://localhost:8000/health
-   Expected: {"status": "ok", "service": "voice-agent"}
-
-4. Deploy to Railway to get a public URL for Plivo:
-   - Push to GitHub
-   - Railway auto-deploys
-   - Copy the Railway URL (e.g., https://voicehere-production.up.railway.app)
-   - Update Plivo console: Phone Numbers > Edit > Voice Callback URL:
-     https://voicehere-production.up.railway.app/incoming-call
-
-5. Test the audio echo:
-   - Call your Plivo DID number
-   - You should hear your own voice echoed back
-   - Server logs show: "Received audio chunk: X bytes"
-   - This confirms the WebSocket round-trip is working
-
-WHAT THIS PHASE DOES:
----------------------
-- /incoming-call (POST): Returns Plivo XML to open bidirectional WebSocket
-- /media-stream (WebSocket): Receives audio from Plivo, echoes it back
-- No STT/LLM yet - just audio echo for testing the plumbing
-- Next phase: Add STT (speech-to-text), LLM (response generation), TTS (text-to-speech)
 """
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -44,6 +8,7 @@ from fastapi.responses import PlainTextResponse
 import json
 import base64
 import logging
+import asyncio
 from config import get_config_keys, SERVER_URL
 from stt import DeepgramSTT
 from tts import text_to_speech
@@ -74,10 +39,10 @@ async def startup_event():
 
 
 # ============================================================================
-# HEALTH CHECK ENDPOINT
+# HEALTH CHECK ENDPOINT (Accepts both GET and POST to handle monitoring pings)
 # ============================================================================
 
-@app.get("/health")
+@app.api_route("/health", methods=["GET", "POST"])
 async def health_check():
     """Health check endpoint for Railway/monitoring."""
     return {"status": "ok", "service": "voice-agent"}
@@ -90,12 +55,6 @@ async def health_check():
 def generate_plivo_xml(server_url: str) -> str:
     """
     Generate Plivo XML that opens a bidirectional WebSocket stream.
-    
-    Args:
-        server_url: Your public URL (e.g., https://voicehere.up.railway.app)
-    
-    Returns:
-        Plivo XML as string
     """
     websocket_url = f"wss://{server_url.replace('https://', '').replace('http://', '')}/media-stream"
     
@@ -113,9 +72,6 @@ def generate_plivo_xml(server_url: str) -> str:
 async def incoming_call():
     """
     Plivo webhook for incoming calls.
-    
-    When a call comes in to your Plivo DID, Plivo POSTs to this endpoint.
-    We respond with XML that opens a bidirectional WebSocket to /media-stream.
     """
     xml_response = generate_plivo_xml(SERVER_URL)
     logger.info("Incoming call received, opening WebSocket stream")
@@ -129,15 +85,9 @@ async def incoming_call():
 async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
     """
     Send audio back to the caller over the WebSocket.
-    
-    Args:
-        websocket: The WebSocket connection to Plivo
-        audio_bytes: Raw audio bytes (mulaw format, 8000 Hz)
     """
-    # Base64 encode the audio
     audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
     
-    # Send in Plivo JSON format
     message = {
         "event": "playAudio",
         "media": audio_base64
@@ -154,17 +104,16 @@ async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
 async def media_stream(websocket: WebSocket):
     """
     WebSocket endpoint for bidirectional audio streaming with Plivo.
-    Phase 3-5: STT → LLM → TTS pipeline.
     """
     await websocket.accept()
 
-    # Per-call state — never shared between calls
     call_id = None
     conversation_history = []
 
-    # Initialise STT with a callback that runs the full LLM → TTS pipeline
     async def on_transcript(transcript: str):
         """Called by Deepgram STT when caller finishes speaking."""
+        if not transcript or not transcript.strip():
+            return
 
         # Check for escalation first
         if is_escalation_request(transcript):
@@ -178,6 +127,7 @@ async def media_stream(websocket: WebSocket):
 
         # Get LLM response
         response_text = await get_llm_response(transcript, conversation_history)
+        logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
 
         # Convert to speech and send back to caller
         audio = await text_to_speech(response_text)
@@ -187,7 +137,6 @@ async def media_stream(websocket: WebSocket):
     stt = DeepgramSTT(on_transcript=on_transcript)
 
     try:
-        # Connect to Deepgram STT
         await stt.connect()
 
         # Send greeting immediately when call starts
@@ -195,8 +144,6 @@ async def media_stream(websocket: WebSocket):
         if greeting_audio:
             await send_audio_to_caller(websocket, greeting_audio)
             logger.info(f"[TTS] Greeting sent to caller")
-
-        import asyncio
 
         async def receive_from_plivo():
             """Receive audio from Plivo and forward to Deepgram."""
@@ -211,7 +158,13 @@ async def media_stream(websocket: WebSocket):
                     logger.info(f"✓ Call started - Call ID: {call_id}")
 
                 elif event == "media":
-                    audio_base64 = message.get("media")
+                    # Plivo sends media as an object block: {"event": "media", "media": {"payload": "..."}}
+                    media_data = message.get("media")
+                    if isinstance(media_data, dict):
+                        audio_base64 = media_data.get("payload")
+                    else:
+                        audio_base64 = media_data
+
                     if audio_base64:
                         audio_bytes = base64.b64decode(audio_base64)
                         await stt.send_audio(audio_bytes)
@@ -220,7 +173,6 @@ async def media_stream(websocket: WebSocket):
                     logger.info(f"✓ Call ended - Call ID: {call_id}")
                     break
 
-        # Run Plivo receiver and Deepgram transcript listener concurrently
         await asyncio.gather(
             receive_from_plivo(),
             stt.receive_transcripts()
@@ -237,28 +189,8 @@ async def media_stream(websocket: WebSocket):
         except Exception:
             pass
 
-# ============================================================================
-# ROOT ROUTE (for reference)
-# ============================================================================
-
-@app.get("/")
-async def root():
-    """Root route - lists available endpoints."""
-    return {
-        "service": "VoiceHere - AI Voice Agent",
-        "version": "0.1.0",
-        "endpoints": {
-            "GET /health": "Health check",
-            "POST /incoming-call": "Plivo webhook (receives incoming calls)",
-            "WebSocket /media-stream": "Bidirectional audio stream",
-        },
-        "docs": "/docs"
-    }
-
 
 if __name__ == "__main__":
     import uvicorn
     from config import PORT
-    # In production, Railway starts the app via Procfile using $PORT env var.
-    # This block only runs when you do `python main.py` locally.
     uvicorn.run(app, host="0.0.0.0", port=PORT)
