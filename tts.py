@@ -10,11 +10,10 @@ from config import DEEPGRAM_API_KEY
 
 logger = logging.getLogger(__name__)
 
-# Fixed string concatenation layout to prevent URL/DNS lookup parsing issues
-DEEPGRAM_TTS_URL = "https://api.speech.deepgram.com/v1/speak?model=aura-asteria-en&encoding=mulaw&sample_rate=8000"
+# Keep the base domain completely untouched and isolated from query params
+DEEPGRAM_TTS_BASE_URL = "https://api.speech.deepgram.com/v1/speak"
 
 # Simple cache for repeated phrases (e.g. greeting)
-# Max 50 entries — oldest evicted when full
 _TTS_CACHE: OrderedDict = OrderedDict()
 MAX_CACHE_SIZE = 50
 
@@ -25,12 +24,6 @@ MULAW_SILENCE = bytes([0xFF] * 4000)
 async def text_to_speech(text: str) -> bytes:
     """
     Convert text to mulaw audio bytes via Deepgram TTS.
-
-    Args:
-        text: The text to speak aloud
-
-    Returns:
-        Raw mulaw audio bytes at 8000Hz, or silence on error
     """
     if not text or not text.strip():
         return MULAW_SILENCE
@@ -41,10 +34,21 @@ async def text_to_speech(text: str) -> bytes:
         logger.info(f"[TTS] Cache hit for: {text[:40]}")
         return _TTS_CACHE[text]
 
+    # Explicitly separate parameters to assist internal HTTP client parser layout
+    params = {
+        "model": "aura-asteria-en",
+        "encoding": "mulaw",
+        "sample_rate": "8000"
+    }
+
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        # Build standard system pool transport to avoid complex Docker/Nixpacks DNS loops
+        transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0")
+        
+        async with httpx.AsyncClient(transport=transport, timeout=15.0) as client:
             response = await client.post(
-                DEEPGRAM_TTS_URL,
+                DEEPGRAM_TTS_BASE_URL,
+                params=params,
                 headers={
                     "Authorization": f"Token {DEEPGRAM_API_KEY}",
                     "Content-Type": "application/json"
