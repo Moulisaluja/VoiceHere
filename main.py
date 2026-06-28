@@ -52,16 +52,41 @@ async def incoming_call():
     return PlainTextResponse(xml_response, media_type="application/xml")
 
 
+# ============================================================================
+# FIXED HELPER FUNCTION: Send Audio to Caller (Plivo Object Structure Match)
+# ============================================================================
+
 async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
+    """
+    Send audio back to the caller over the WebSocket.
+    
+    Args:
+        websocket: The WebSocket connection to Plivo
+        audio_bytes: Raw audio bytes (mulaw format, 8000 Hz, headerless)
+    """
     if not audio_bytes:
         return
+        
+    # Convert clean raw binary audio frames to base64 ASCII text string
     audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
+    
+    # CRITICAL FIX: Plivo requires 'media' to be a structured dictionary with parameters, 
+    # instead of just a raw base64 string payload value.
     message = {
         "event": "playAudio",
-        "media": audio_base64
+        "media": {
+            "contentType": "audio/x-mulaw",
+            "sampleRate": 8000,
+            "payload": audio_base64
+        }
     }
+    
     await websocket.send_json(message)
 
+
+# ============================================================================
+# WEBSOCKET: Media Stream (Audio Bidirectional)
+# ============================================================================
 
 @app.websocket("/media-stream")
 async def media_stream(websocket: WebSocket):
