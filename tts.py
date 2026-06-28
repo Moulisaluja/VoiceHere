@@ -11,7 +11,7 @@ from config import DEEPGRAM_API_KEY
 logger = logging.getLogger(__name__)
 
 # Keep the base domain completely untouched and isolated from query params
-DEEPGRAM_TTS_BASE_URL = "https://api.speech.deepgram.com/v1/speak"
+DEEPGRAM_TTS_BASE_URL = "https://api.deepgram.com/v1/speak"
 
 # Simple cache for repeated phrases (e.g. greeting)
 _TTS_CACHE: OrderedDict = OrderedDict()
