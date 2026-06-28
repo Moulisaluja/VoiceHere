@@ -14,139 +14,93 @@ from stt import DeepgramSTT
 from tts import text_to_speech
 from llm import get_llm_response, is_escalation_request, GREETING
 
-# Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Initialize FastAPI app
 app = FastAPI(title="VoiceHere", version="0.1.0")
 
 
-# ============================================================================
-# STARTUP EVENT: Verify all config keys are loaded
-# ============================================================================
-
 @app.on_event("startup")
 async def startup_event():
-    """Load and verify all configuration on startup."""
     try:
         config_keys = get_config_keys()
         logger.info("✓ Configuration loaded successfully")
-        logger.info(f"✓ Loaded config keys: {', '.join(sorted(config_keys))}")
     except ValueError as e:
         logger.error(f"✗ Configuration error: {e}")
         raise
 
 
-# ============================================================================
-# HEALTH CHECK ENDPOINT (Accepts both GET and POST to handle monitoring pings)
-# ============================================================================
-
 @app.api_route("/health", methods=["GET", "POST"])
 async def health_check():
-    """Health check endpoint for Railway/monitoring."""
     return {"status": "ok", "service": "voice-agent"}
 
 
-# ============================================================================
-# PLIVO TELEPHONY INTEGRATION
-# ============================================================================
-
 def generate_plivo_xml(server_url: str) -> str:
-    """
-    Generate Plivo XML that opens a bidirectional WebSocket stream.
-    """
     websocket_url = f"wss://{server_url.replace('https://', '').replace('http://', '')}/media-stream"
-    
-    plivo_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-mulaw;rate=8000">
         {websocket_url}
     </Stream>
 </Response>
-"""
-    return plivo_xml.strip()
+""".strip()
 
 
 @app.post("/incoming-call")
 async def incoming_call():
-    """
-    Plivo webhook for incoming calls.
-    """
     xml_response = generate_plivo_xml(SERVER_URL)
-    logger.info("Incoming call received, opening WebSocket stream")
     return PlainTextResponse(xml_response, media_type="application/xml")
 
 
-# ============================================================================
-# HELPER FUNCTION: Send Audio to Caller
-# ============================================================================
-
 async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
-    """
-    Send audio back to the caller over the WebSocket.
-    """
+    if not audio_bytes:
+        return
     audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
-    
     message = {
         "event": "playAudio",
         "media": audio_base64
     }
-    
     await websocket.send_json(message)
 
 
-# ============================================================================
-# WEBSOCKET: Media Stream (Audio Bidirectional)
-# ============================================================================
-
 @app.websocket("/media-stream")
 async def media_stream(websocket: WebSocket):
-    """
-    WebSocket endpoint for bidirectional audio streaming with Plivo.
-    """
     await websocket.accept()
 
     call_id = None
     conversation_history = []
+    
+    # Simple primitive flag to ensure we aren't cross-firing audio frames pre-handshake
+    handshake_ready = asyncio.Event()
 
     async def on_transcript(transcript: str):
         """Called by Deepgram STT when caller finishes speaking."""
         if not transcript or not transcript.strip():
             return
 
-        # Check for escalation first
+        # Explicitly wait until the phone call session variables are anchored
+        await handshake_ready.wait()
+
         if is_escalation_request(transcript):
             logger.info(f"[ESCALATE] Caller requested human: {transcript}")
             escalation_text = "Let me connect you to our support team, please hold for a moment."
             audio = await text_to_speech(escalation_text)
-            if audio:
-                await send_audio_to_caller(websocket, audio)
+            await send_audio_to_caller(websocket, audio)
             await websocket.close()
             return
 
-        # Get LLM response
         response_text = await get_llm_response(transcript, conversation_history)
         logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
 
-        # Convert to speech and send back to caller
         audio = await text_to_speech(response_text)
-        if audio:
-            await send_audio_to_caller(websocket, audio)
+        await send_audio_to_caller(websocket, audio)
 
     stt = DeepgramSTT(on_transcript=on_transcript)
 
     try:
         await stt.connect()
 
-        # Send greeting immediately when call starts
-        greeting_audio = await text_to_speech(GREETING)
-        if greeting_audio:
-            await send_audio_to_caller(websocket, greeting_audio)
-            logger.info(f"[TTS] Greeting sent to caller")
-
         async def receive_from_plivo():
-            """Receive audio from Plivo and forward to Deepgram."""
             nonlocal call_id
             while True:
                 data = await websocket.receive_text()
@@ -156,9 +110,15 @@ async def media_stream(websocket: WebSocket):
                 if event == "start":
                     call_id = message.get("callId")
                     logger.info(f"✓ Call started - Call ID: {call_id}")
+                    
+                    # Fire greeting audio directly after confirmation handshake
+                    greeting_audio = await text_to_speech(GREETING)
+                    await send_audio_to_caller(websocket, greeting_audio)
+                    logger.info(f"[TTS] Greeting sent to caller")
+                    
+                    handshake_ready.set()
 
                 elif event == "media":
-                    # Plivo sends media as an object block: {"event": "media", "media": {"payload": "..."}}
                     media_data = message.get("media")
                     if isinstance(media_data, dict):
                         audio_base64 = media_data.get("payload")
