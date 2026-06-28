@@ -42,42 +42,53 @@ def is_escalation_request(text: str) -> bool:
 async def get_llm_response(user_text: str, history: list) -> str:
     """
     Generate agent response using Groq LLM, injecting live Shopify data when needed.
-
-    Args:
-        user_text: What the caller just said (transcript from STT)
-        history: Conversation history for this call (modified in place)
-
-    Returns:
-        Agent response text to be spoken via TTS
     """
     if not user_text or not user_text.strip():
         return FALLBACK_RESPONSE
 
-    # Check for order number in caller's speech and inject live Shopify data
     detected_order = extract_order_number(user_text)
     system_context_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     if detected_order:
+        logger.info(f"[LLM] Complete order number detected: {detected_order}")
         live_status = await get_order_by_name(detected_order)
         logger.info(f"[Shopify] Lookup for #{detected_order}: {live_status[:60]}")
 
-        # Only inject if we got real data — prevent hallucination
-        if "could not find" in live_status.lower() or "not available" in live_status.lower():
+        not_found = (
+            "could not find" in live_status.lower()
+            or "not available" in live_status.lower()
+            or "trouble accessing" in live_status.lower()
+        )
+
+        if not_found:
             system_context_messages.append({
                 "role": "system",
                 "content": (
-                    f"Order lookup for #{detected_order} returned no results. "
-                    "Tell the caller you cannot find that order number and ask them to verify it. "
-                    "Do NOT make up any order status."
+                    f"Shopify lookup for order #{detected_order} returned no results. "
+                    f"Tell the caller: I could not find order {detected_order} in our system. "
+                    "Ask them to double-check the number. "
+                    "Do NOT invent any order status, delivery date, or product name."
                 )
             })
         else:
             system_context_messages.append({
                 "role": "system",
                 "content": (
-                    f"REAL-TIME DATABASE CONTEXT: {live_status}. "
-                    "Relay this status clearly to the caller. "
-                    "Do not add any information beyond what is provided here."
+                    f"VERIFIED ORDER DATA FROM SHOPIFY: {live_status} "
+                    "Relay ONLY this information to the caller. "
+                    "Do not add delivery dates, product names, or any detail "
+                    "not explicitly in the data above."
+                )
+            })
+    else:
+        # No complete order number found — tell LLM explicitly not to guess
+        if any(word in user_text.lower() for word in ["order", "number", "id"]):
+            system_context_messages.append({
+                "role": "system",
+                "content": (
+                    "The caller mentioned an order but no complete order number was detected. "
+                    "Ask them to provide the full order number clearly. "
+                    "Do NOT reference any previous order numbers from conversation history."
                 )
             })
 
@@ -89,7 +100,7 @@ async def get_llm_response(user_text: str, history: list) -> str:
             model="llama-3.1-8b-instant",
             messages=full_messages_payload,
             max_tokens=120,
-            temperature=0.4
+            temperature=0.2  # lowered from 0.4 — less creative = less hallucination
         )
 
         reply = response.choices[0].message.content.strip()
@@ -97,7 +108,6 @@ async def get_llm_response(user_text: str, history: list) -> str:
         if not reply:
             reply = FALLBACK_RESPONSE
 
-        # Only update history after a successful LLM response
         history.append(current_history_turn)
         history.append({"role": "assistant", "content": reply})
 

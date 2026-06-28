@@ -178,70 +178,81 @@ class ShopifyUnavailableError(ShopifyAPIError):
 def extract_order_number(text: str) -> str | None:
     """
     Extract alphanumeric order number from caller's speech.
+    Requires minimum 8 characters to avoid partial matches.
+    
     Handles:
     - Spoken letters + numbers: "p t s d three five six zero" → "PTSD3560"
-    - Direct: "PTSD3560" or "ptsd3560"
-    - Numeric only: "1045"
+    - Direct alphanumeric: "PTSD3560"
+    - NATO alphabet: "papa tango sierra delta three five six zero"
     """
     if not text:
         return None
 
-    # Word-to-digit mapping for spoken numbers
+    # Word-to-digit mapping
     word_to_digit = {
         "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
         "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
     }
 
-    # NATO / single letter spoken words (callers often say "papa" for P etc.)
+    # NATO alphabet
     nato_to_letter = {
         "alpha": "A", "bravo": "B", "charlie": "C", "delta": "D",
         "echo": "E", "foxtrot": "F", "golf": "G", "hotel": "H",
         "india": "I", "juliet": "J", "kilo": "K", "lima": "L",
         "mike": "M", "november": "N", "oscar": "O", "papa": "P",
         "quebec": "Q", "romeo": "R", "sierra": "S", "tango": "T",
-        "uniform": "U", "victor": "V", "whiskey": "W", "x-ray": "X",
+        "uniform": "U", "victor": "V", "whiskey": "W", "xray": "X",
         "yankee": "Y", "zulu": "Z"
+    }
+
+    # Filler words to skip
+    filler = {
+        "my", "order", "number", "is", "it", "the", "please", "sure",
+        "okay", "yeah", "and", "with", "for", "a", "an", "no", "so",
+        "i", "me", "to", "of", "hi", "hello", "its", "that"
     }
 
     text_lower = text.lower().strip()
 
-    # First try: direct alphanumeric pattern already in text (e.g. "PTSD3560")
+    # First: direct alphanumeric already in text e.g. "PTSD3560"
     direct_match = re.search(r'\b([A-Za-z]{2,6}\d{3,7})\b', text)
     if direct_match:
-        return direct_match.group(1).upper()
-
-    # Second try: reconstruct from spoken letters and numbers
-    # e.g. "p t s d three five six zero" → "PTSD3560"
-    tokens = text_lower.split()
-    reconstructed = []
-    found_something = False
-
-    for token in tokens:
-        # Skip filler words
-        if token in ("my", "order", "number", "is", "it", "the", "please",
-                     "sure", "okay", "yeah", "and", "with", "for", "a"):
-            continue
-        if token in word_to_digit:
-            reconstructed.append(word_to_digit[token])
-            found_something = True
-        elif token in nato_to_letter:
-            reconstructed.append(nato_to_letter[token])
-            found_something = True
-        elif len(token) == 1 and token.isalpha():
-            # Single spoken letter: "p" → "P"
-            reconstructed.append(token.upper())
-            found_something = True
-        elif token.isdigit():
-            reconstructed.append(token)
-            found_something = True
-
-    if found_something and len(reconstructed) >= 4:
-        result = "".join(reconstructed)
-        # Must contain at least one letter and one digit to be a valid order ID
-        if any(c.isalpha() for c in result) and any(c.isdigit() for c in result):
+        result = direct_match.group(1).upper()
+        if len(result) >= 8:
+            logger.info(f"[extract_order] Direct match: {result}")
             return result
 
-    # Third try: pure numeric fallback (e.g. "order 1045")
+    # Second: reconstruct from spoken tokens
+    tokens = text_lower.split()
+    reconstructed = []
+
+    for token in tokens:
+        token_clean = token.strip(".,!?")
+        if token_clean in filler:
+            continue
+        if token_clean in word_to_digit:
+            reconstructed.append(word_to_digit[token_clean])
+        elif token_clean in nato_to_letter:
+            reconstructed.append(nato_to_letter[token_clean])
+        elif len(token_clean) == 1 and token_clean.isalpha():
+            reconstructed.append(token_clean.upper())
+        elif token_clean.isdigit():
+            reconstructed.append(token_clean)
+
+    if reconstructed:
+        result = "".join(reconstructed)
+        has_letter = any(c.isalpha() for c in result)
+        has_digit = any(c.isdigit() for c in result)
+
+        # CRITICAL: only return if complete order number length reached
+        if has_letter and has_digit and len(result) >= 8:
+            logger.info(f"[extract_order] Reconstructed: {result}")
+            return result
+        else:
+            logger.info(f"[extract_order] Incomplete ({len(result)} chars), skipping: {result}")
+            return None
+
+    # Pure numeric fallback
     numeric_match = re.search(r'\b(\d{4,7})\b', text_lower)
     if numeric_match:
         return numeric_match.group(1)

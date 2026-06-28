@@ -17,7 +17,7 @@ DEEPGRAM_STT_URL = (
     "&channels=1"
     "&model=nova-2"
     "&punctuate=true"
-    "&endpointing=1500"
+    "&endpointing=3000"
     "&interim_results=false"
 )
 
