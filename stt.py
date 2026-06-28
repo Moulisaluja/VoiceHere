@@ -17,10 +17,10 @@ DEEPGRAM_STT_URL = (
     "&channels=1"
     "&model=nova-2"
     "&punctuate=true"
-    "&endpointing=500"
+    "&endpointing=1500"
     "&interim_results=false"
+    "&utterance_end_ms=2000"
 )
-
 
 class DeepgramSTT:
     """

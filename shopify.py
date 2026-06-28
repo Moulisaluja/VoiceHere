@@ -175,41 +175,78 @@ class ShopifyUnavailableError(ShopifyAPIError):
 # ============================================================================
 # ORDER NUMBER EXTRACTION — used by llm.py to detect order numbers in speech
 # ============================================================================
-
 def extract_order_number(text: str) -> str | None:
     """
-    Extract an order number from caller's speech transcript.
-
-    Handles spoken formats:
-    - "my order is 1045"
-    - "order number 1045"
-    - "#1045"
-    - "ten forty five" → not handled (number-word conversion out of scope)
-
-    Args:
-        text: Raw transcript from STT
-
-    Returns:
-        Order number as string (e.g. "1045") or None if not found
+    Extract alphanumeric order number from caller's speech.
+    Handles:
+    - Spoken letters + numbers: "p t s d three five six zero" → "PTSD3560"
+    - Direct: "PTSD3560" or "ptsd3560"
+    - Numeric only: "1045"
     """
     if not text:
         return None
 
-    # Match 3-7 digit numbers, optionally preceded by # or "order"
-    patterns = [
-        r'order\s+(?:number\s+)?#?(\d{3,7})',  # "order number 1045"
-        r'#(\d{3,7})',                            # "#1045"
-        r'\b(\d{4,7})\b',                         # standalone 4-7 digit number
-    ]
+    # Word-to-digit mapping for spoken numbers
+    word_to_digit = {
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"
+    }
 
-    text_lower = text.lower()
-    for pattern in patterns:
-        match = re.search(pattern, text_lower)
-        if match:
-            return match.group(1)
+    # NATO / single letter spoken words (callers often say "papa" for P etc.)
+    nato_to_letter = {
+        "alpha": "A", "bravo": "B", "charlie": "C", "delta": "D",
+        "echo": "E", "foxtrot": "F", "golf": "G", "hotel": "H",
+        "india": "I", "juliet": "J", "kilo": "K", "lima": "L",
+        "mike": "M", "november": "N", "oscar": "O", "papa": "P",
+        "quebec": "Q", "romeo": "R", "sierra": "S", "tango": "T",
+        "uniform": "U", "victor": "V", "whiskey": "W", "x-ray": "X",
+        "yankee": "Y", "zulu": "Z"
+    }
+
+    text_lower = text.lower().strip()
+
+    # First try: direct alphanumeric pattern already in text (e.g. "PTSD3560")
+    direct_match = re.search(r'\b([A-Za-z]{2,6}\d{3,7})\b', text)
+    if direct_match:
+        return direct_match.group(1).upper()
+
+    # Second try: reconstruct from spoken letters and numbers
+    # e.g. "p t s d three five six zero" → "PTSD3560"
+    tokens = text_lower.split()
+    reconstructed = []
+    found_something = False
+
+    for token in tokens:
+        # Skip filler words
+        if token in ("my", "order", "number", "is", "it", "the", "please",
+                     "sure", "okay", "yeah", "and", "with", "for", "a"):
+            continue
+        if token in word_to_digit:
+            reconstructed.append(word_to_digit[token])
+            found_something = True
+        elif token in nato_to_letter:
+            reconstructed.append(nato_to_letter[token])
+            found_something = True
+        elif len(token) == 1 and token.isalpha():
+            # Single spoken letter: "p" → "P"
+            reconstructed.append(token.upper())
+            found_something = True
+        elif token.isdigit():
+            reconstructed.append(token)
+            found_something = True
+
+    if found_something and len(reconstructed) >= 4:
+        result = "".join(reconstructed)
+        # Must contain at least one letter and one digit to be a valid order ID
+        if any(c.isalpha() for c in result) and any(c.isdigit() for c in result):
+            return result
+
+    # Third try: pure numeric fallback (e.g. "order 1045")
+    numeric_match = re.search(r'\b(\d{4,7})\b', text_lower)
+    if numeric_match:
+        return numeric_match.group(1)
 
     return None
-
 
 # ============================================================================
 # BUSINESS FUNCTIONS — what llm.py actually calls

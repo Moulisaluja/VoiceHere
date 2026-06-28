@@ -59,15 +59,27 @@ async def get_llm_response(user_text: str, history: list) -> str:
 
     if detected_order:
         live_status = await get_order_by_name(detected_order)
-        logger.info(f"[Shopify] Injected context for #{detected_order}: {live_status[:60]}")
-        system_context_messages.append({
-            "role": "system",
-            "content": (
-                f"REAL-TIME DATABASE CONTEXT: {live_status}. "
-                "Relay this status info clearly to the caller. "
-                "Do not make up delivery or tracking data."
-            )
-        })
+        logger.info(f"[Shopify] Lookup for #{detected_order}: {live_status[:60]}")
+
+        # Only inject if we got real data — prevent hallucination
+        if "could not find" in live_status.lower() or "not available" in live_status.lower():
+            system_context_messages.append({
+                "role": "system",
+                "content": (
+                    f"Order lookup for #{detected_order} returned no results. "
+                    "Tell the caller you cannot find that order number and ask them to verify it. "
+                    "Do NOT make up any order status."
+                )
+            })
+        else:
+            system_context_messages.append({
+                "role": "system",
+                "content": (
+                    f"REAL-TIME DATABASE CONTEXT: {live_status}. "
+                    "Relay this status clearly to the caller. "
+                    "Do not add any information beyond what is provided here."
+                )
+            })
 
     current_history_turn = {"role": "user", "content": user_text}
     full_messages_payload = system_context_messages + history + [current_history_turn]
