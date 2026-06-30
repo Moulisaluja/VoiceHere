@@ -194,10 +194,12 @@ def extract_order_number(text: str) -> str | None:
     }
 
     filler = {
-        "my", "order", "number", "is", "it", "the", "please", "sure",
-        "okay", "yeah", "and", "with", "for", "a", "an", "no", "so",
-        "i", "me", "to", "of", "hi", "hello", "its", "that", "digits",
-        "last", "four", "digit", "are", "just"
+    "my", "order", "number", "is", "it", "the", "please", "sure",
+    "okay", "yeah", "and", "with", "for", "a", "an", "no", "so",
+    "i", "me", "to", "of", "hi", "hello", "its", "that", "digits",
+    "last", "four", "digit", "are", "just", "here", "can", "you",
+    "tell", "about", "what", "how", "when", "where", "track",
+    "delivery", "return", "want", "need", "help", "check", "another"
     }
 
     text_lower = text.lower().strip()
@@ -223,14 +225,15 @@ def extract_order_number(text: str) -> str | None:
         elif token_clean.isdigit():
             reconstructed.append(token_clean)
         elif len(token_clean) == 1 and token_clean.isalpha():
-            # Single letter detected — caller is still spelling letters
-            found_letter = True
-            break
+            # Single letter — but only flag as letter-spelling if
+            # it's a consonant (vowels like 'a' are common words)
+            if token_clean not in ('a', 'i'):
+                found_letter = True
+                break
         elif token_clean.isalpha() and token_clean not in filler:
-            # Multi-letter word that isn't a digit word or filler
-            # Could be a letter being spelled or a word — mark as letter
-            found_letter = True
-            break
+            # Multi-letter non-digit word — ignore, don't flag as letter
+            # This prevents "zero", "five" etc from being caught here
+            pass
 
     # If any letters found, return None — force agent to ask for digits only
     if found_letter:

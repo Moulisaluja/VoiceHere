@@ -94,31 +94,34 @@ async def media_stream(websocket: WebSocket):
 
     call_id = None
     conversation_history = []
-    
-    # Simple primitive flag to ensure we aren't cross-firing audio frames pre-handshake
     handshake_ready = asyncio.Event()
+    processing_lock = asyncio.Lock()  # ← ADD THIS
 
     async def on_transcript(transcript: str):
-        """Called by Deepgram STT when caller finishes speaking."""
         if not transcript or not transcript.strip():
             return
 
-        # Explicitly wait until the phone call session variables are anchored
         await handshake_ready.wait()
 
-        if is_escalation_request(transcript):
-            logger.info(f"[ESCALATE] Caller requested human: {transcript}")
-            escalation_text = "Let me connect you to our support team, please hold for a moment."
-            audio = await text_to_speech(escalation_text)
-            await send_audio_to_caller(websocket, audio)
-            await websocket.close()
+        # If already processing a response, skip this transcript
+        if processing_lock.locked():
+            logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
             return
 
-        response_text = await get_llm_response(transcript, conversation_history)
-        logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
+        async with processing_lock:  # ← WRAP EVERYTHING IN LOCK
+            if is_escalation_request(transcript):
+                logger.info(f"[ESCALATE] Caller requested human: {transcript}")
+                escalation_text = "Let me connect you to our support team, please hold for a moment."
+                audio = await text_to_speech(escalation_text)
+                await send_audio_to_caller(websocket, audio)
+                await websocket.close()
+                return
 
-        audio = await text_to_speech(response_text)
-        await send_audio_to_caller(websocket, audio)
+            response_text = await get_llm_response(transcript, conversation_history)
+            logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
+
+            audio = await text_to_speech(response_text)
+            await send_audio_to_caller(websocket, audio)
 
     stt = DeepgramSTT(on_transcript=on_transcript)
 
