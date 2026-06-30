@@ -1,9 +1,10 @@
 """
 LLM agent using Groq (llama-3.1-8b-instant).
-Handles conversation history per call and generates voice-appropriate responses.
+Handles conversation history per call and generates voice-appropriate JSON responses.
 """
 
 import re
+import json
 import logging
 from groq import Groq
 from config import GROQ_API_KEY
@@ -13,11 +14,7 @@ logger = logging.getLogger(__name__)
 groq_client = Groq(api_key=GROQ_API_KEY)
 
 GREETING = "Thank you for calling. How can I help you today?"
-FALLBACK_RESPONSE = "I am sorry, I did not catch that. Could you please repeat?"
-ESCALATION_KEYWORDS = [
-    "agent", "human", "transfer", "speak to someone",
-    "real person", "representative", "manager"
-]
+FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
 
 SYSTEM_PROMPT = """You are a customer support voice agent for an Indian electronics retailer.
 You help callers with order status, product questions, returns, and basic technical support.
@@ -25,31 +22,17 @@ You help callers with order status, product questions, returns, and basic techni
 Strict rules you must follow:
 - Every response must be 1-2 sentences maximum. This is a phone call, not a chat.
 - Speak naturally. No bullet points, no numbered lists, no markdown formatting.
-- When a caller asks about an order, always ask: "Could you please share the last 4 digits of your order number?"
-- Accept ONLY numeric digits for order lookup. If the caller says any letters or alphabets, say exactly: "I only need the last 4 digits of your order number, which are numbers only. For example, 3 5 6 0."
-- If order data is provided to you in REAL-TIME DATABASE CONTEXT, relay it clearly and naturally.
-- Do not invent order details, prices, delivery dates, or product specifications.
-- If you cannot resolve the issue, say: Let me connect you to our support team, please hold.
-- Never say you are an AI unless directly asked.
-- If directly asked if you are an AI or a bot, say: I am a virtual assistant here to help you.
-- Always be polite and patient, even if the caller repeats themselves."""
+- When a caller asks about an order, always ask for the last 4 digits of their order number.
+- Accept ONLY numeric digits for order lookup. If the caller says any letters or alphabets, instruct them that you only need numbers.
+- If order data is provided to you in REAL-TIME DATABASE CONTEXT, relay it clearly and naturally. Do not invent details.
+- Always be polite and patient, even if the caller repeats themselves.
 
-# Words that are allowed even though they contain letters
-# These are normal conversational words, not order ID letters
-SAFE_WORDS = {
-    "need", "help", "order", "status", "check", "want", "please",
-    "thank", "hello", "hi", "okay", "sure", "yes", "no", "my",
-    "is", "it", "the", "a", "an", "and", "with", "for", "to",
-    "of", "me", "i", "so", "just", "last", "four", "digit",
-    "digits", "number", "are", "can", "you", "tell", "about",
-    "what", "how", "when", "where", "track", "delivery", "return"
-}
+OUTPUT FORMAT:
+You must return your response as a raw JSON object with exactly two keys:
+1. "reply": (string) Your natural 1-2 sentence spoken response to the caller.
+2. "escalate": (boolean) Set to true if the caller explicitly wants to connect to another human, agent, team, or if you cannot help them further. Otherwise false.
 
-
-def is_escalation_request(text: str) -> bool:
-    """Check if caller is asking to speak to a human agent."""
-    text_lower = text.lower()
-    return any(keyword in text_lower for keyword in ESCALATION_KEYWORDS)
+Example: {"reply": "Let me connect you to our support team right away.", "escalate": true}"""
 
 
 def _caller_is_spelling_letters(text: str) -> bool:
@@ -65,26 +48,21 @@ def _caller_is_spelling_letters(text: str) -> bool:
     return False
 
 
-async def get_llm_response(user_text: str, history: list) -> str:
+async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, bool]:
     """
-    Generate agent response using Groq LLM, injecting live Shopify data when needed.
-
-    Args:
-        user_text: What the caller just said (transcript from STT)
-        history: Conversation history for this call (modified in place)
+    Generate agent response using Groq LLM JSON mode, injecting live Shopify data when needed.
 
     Returns:
-        Agent response text to be spoken via TTS
+        tuple: (reply_text, escalate_boolean)
     """
     if not user_text or not user_text.strip():
-        return FALLBACK_RESPONSE
+        return "I'm sorry, I didn't hear anything.", False
 
     detected_order = extract_order_number(user_text)
     is_spelling = _caller_is_spelling_letters(user_text)
     system_context_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
     if detected_order:
-        # Clean 4-digit number found — do Shopify lookup
         logger.info(f"[LLM] 4-digit order suffix detected: {detected_order}")
         live_status = await get_order_by_name(detected_order)
         logger.info(f"[Shopify] Lookup for suffix {detected_order}: {live_status[:60]}")
@@ -100,44 +78,30 @@ async def get_llm_response(user_text: str, history: list) -> str:
                 "role": "system",
                 "content": (
                     f"No order found ending in {detected_order}. "
-                    f"Tell the caller: I could not find an order ending in {detected_order}. "
-                    "Ask them to double-check the last 4 digits. "
-                    "Remind them it should be 4 numbers only, like 3 5 6 0. "
-                    "Do NOT invent any order status, delivery date, or product name."
+                    f"Tell the caller you could not find an order ending in {detected_order} and ask them to double-check. "
+                    "Remind them it should be 4 numbers only, like 3 5 6 0."
                 )
             })
         else:
             system_context_messages.append({
                 "role": "system",
-                "content": (
-                    f"VERIFIED ORDER DATA FROM SHOPIFY: {live_status} "
-                    "Relay ONLY this information to the caller. "
-                    "Do not add delivery dates, product names, or any detail "
-                    "not explicitly stated in the data above."
-                )
+                "content": f"REAL-TIME DATABASE CONTEXT: {live_status}. Relay this true tracking data. Do not invent dates."
             })
 
     elif is_spelling:
-        # Caller is spelling letters — stop them and redirect to digits only
         system_context_messages.append({
             "role": "system",
             "content": (
-                "The caller is spelling individual letters. Stop them politely and say: "
-                "I only need the last 4 digits of your order number, which are numbers only. "
-                "Please say them one by one, for example: 3, 5, 6, 0."
+                "The caller is spelling individual letters. Stop them politely and say exactly: "
+                "I only need the last 4 digits of your order number, which are numbers only. For example, 3 5 6 0."
             )
         })
 
     else:
-        # No order number yet — guide caller if they mentioned order
         if any(word in user_text.lower() for word in ["order", "number", "id", "track"]):
             system_context_messages.append({
                 "role": "system",
-                "content": (
-                    "The caller is asking about an order but has not provided the number yet. "
-                    "Ask them: Could you please share the last 4 digits of your order number? "
-                    "These are numbers only, not letters."
-                )
+                "content": "The caller is asking about an order. Ask them: Could you please share the last 4 digits of your order number?"
             })
 
     current_history_turn = {"role": "user", "content": user_text}
@@ -147,21 +111,22 @@ async def get_llm_response(user_text: str, history: list) -> str:
         response = groq_client.chat.completions.create(
             model="llama-3.1-8b-instant",
             messages=full_messages_payload,
-            max_tokens=120,
-            temperature=0.2
+            max_tokens=150,
+            temperature=0.2,
+            response_format={"type": "json_object"}  # Forces Groq to return clean JSON structure
         )
 
-        reply = response.choices[0].message.content.strip()
+        result_json = json.loads(response.choices[0].message.content.strip())
+        reply = result_json.get("reply", "How else can I help you today?")
+        escalate = result_json.get("escalate", False)
 
-        if not reply:
-            reply = FALLBACK_RESPONSE
-
+        # Update history with clean text representation
         history.append(current_history_turn)
         history.append({"role": "assistant", "content": reply})
 
-        logger.info(f"[LLM] Agent: {reply[:80]}")
-        return reply
+        logger.info(f"[LLM] Agent: {reply[:80]} | Escalated: {escalate}")
+        return reply, escalate
 
     except Exception as e:
-        logger.error(f"[LLM] Groq error: {e}")
-        return FALLBACK_RESPONSE
+        logger.error(f"[LLM] Groq/JSON parsing error: {e}")
+        return "I am sorry, I missed that. Could you repeat?", False

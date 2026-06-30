@@ -10,14 +10,16 @@ from config import DEEPGRAM_API_KEY
 
 logger = logging.getLogger(__name__)
 
-DEEPGRAM_STT_URL = (
+# Language and smart_format are they 'key'!
+DEEPGRAM_WS_URL = (
     "wss://api.deepgram.com/v1/listen"
     "?encoding=mulaw"
     "&sample_rate=8000"
     "&channels=1"
     "&model=nova-2"
-    "&punctuate=true"
-    "&endpointing=3000"
+    "&language=en-IN"     # <-- CRITICAL: Switches model context tracking to Indian English accents
+    "&smart_format=true"  # <-- Enhances numbers like order IDs ("3570") handling
+    "&endpointing=500"
     "&interim_results=false"
 )
 

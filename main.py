@@ -12,7 +12,7 @@ import asyncio
 from config import get_config_keys, SERVER_URL
 from stt import DeepgramSTT
 from tts import text_to_speech
-from llm import get_llm_response, is_escalation_request, GREETING
+from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -59,19 +59,12 @@ async def incoming_call():
 async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
     """
     Send audio back to the caller over the WebSocket.
-    
-    Args:
-        websocket: The WebSocket connection to Plivo
-        audio_bytes: Raw audio bytes (mulaw format, 8000 Hz, headerless)
     """
     if not audio_bytes:
         return
         
-    # Convert clean raw binary audio frames to base64 ASCII text string
     audio_base64 = base64.b64encode(audio_bytes).decode("utf-8")
     
-    # CRITICAL FIX: Plivo requires 'media' to be a structured dictionary with parameters, 
-    # instead of just a raw base64 string payload value.
     message = {
         "event": "playAudio",
         "media": {
@@ -95,7 +88,7 @@ async def media_stream(websocket: WebSocket):
     call_id = None
     conversation_history = []
     handshake_ready = asyncio.Event()
-    processing_lock = asyncio.Lock()  # ← ADD THIS
+    processing_lock = asyncio.Lock()
 
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
@@ -103,25 +96,29 @@ async def media_stream(websocket: WebSocket):
 
         await handshake_ready.wait()
 
-        # If already processing a response, skip this transcript
+        # If already processing a response, skip this transcript to prevent spiraling
         if processing_lock.locked():
             logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
             return
 
-        async with processing_lock:  # ← WRAP EVERYTHING IN LOCK
-            if is_escalation_request(transcript):
-                logger.info(f"[ESCALATE] Caller requested human: {transcript}")
-                escalation_text = "Let me connect you to our support team, please hold for a moment."
-                audio = await text_to_speech(escalation_text)
-                await send_audio_to_caller(websocket, audio)
-                await websocket.close()
-                return
-
-            response_text = await get_llm_response(transcript, conversation_history)
+        async with processing_lock:
+            # 1. Ask Groq to dynamically handle response generation and intent flagging via JSON
+            response_text, should_escalate = await get_llm_response_dynamic(transcript, conversation_history)
             logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
 
+            # 2. Render text to speech audio frames
             audio = await text_to_speech(response_text)
+            
+            # 3. Stream generated audio frames back down the wire
             await send_audio_to_caller(websocket, audio)
+
+            # 4. Handle LLM-determined dynamic escalation intents immediately
+            if should_escalate:
+                logger.info(f"[ESCALATE] Groq dynamically flagged escalation intent. Dropping stream loop safely.")
+                # Give the outbound audio buffer 2.5 seconds to stream aloud to the caller completely
+                await asyncio.sleep(2.5)
+                await websocket.close()
+                return
 
     stt = DeepgramSTT(on_transcript=on_transcript)
 
@@ -139,7 +136,6 @@ async def media_stream(websocket: WebSocket):
                     call_id = message.get("callId")
                     logger.info(f"✓ Call started - Call ID: {call_id}")
                     
-                    # Fire greeting audio directly after confirmation handshake
                     greeting_audio = await text_to_speech(GREETING)
                     await send_audio_to_caller(websocket, greeting_audio)
                     logger.info(f"[TTS] Greeting sent to caller")
