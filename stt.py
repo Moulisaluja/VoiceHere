@@ -1,6 +1,6 @@
 """
-Speech-to-Text using Deepgram Nova-2.
-Streams mulaw audio from Plivo and returns transcripts in real time.
+Deepgram Speech-to-Text streaming implementation.
+Handles real-time audio forwarding and transcript processing.
 """
 
 import json
@@ -10,82 +10,71 @@ from config import DEEPGRAM_API_KEY
 
 logger = logging.getLogger(__name__)
 
-# Language and smart_format are they 'key'!
-DEEPGRAM_WS_URL = (
+# CRITICAL CONSTANT MATCH: Enforce the exact name 'DEEPGRAM_STT_URL' expected by main/stt loops
+DEEPGRAM_STT_URL = (
     "wss://api.deepgram.com/v1/listen"
     "?encoding=mulaw"
     "&sample_rate=8000"
     "&channels=1"
     "&model=nova-2"
-    "&language=en-IN"     # <-- CRITICAL: Switches model context tracking to Indian English accents
-    "&smart_format=true"  # <-- Enhances numbers like order IDs ("3570") handling
+    "&language=en-IN"     # Indian English accent profile
+    "&smart_format=true"  # Formats numbers cleanly (e.g., '3570')
     "&endpointing=500"
     "&interim_results=false"
 )
 
-class DeepgramSTT:
-    """
-    Manages a WebSocket connection to Deepgram for real-time STT.
-    One instance per call — created on call start, closed on call end.
-    """
 
+class DeepgramSTT:
     def __init__(self, on_transcript):
-        """
-        Args:
-            on_transcript: async callback function(transcript: str)
-                           called every time a final transcript arrives
-        """
         self.on_transcript = on_transcript
         self.ws = None
 
     async def connect(self):
-        """Open WebSocket connection to Deepgram."""
-        self.ws = await websockets.connect(
-            DEEPGRAM_STT_URL,
-            extra_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"}
-        )
-        logger.info("✓ Deepgram STT connected")
+        """Opens a persistent secure WebSocket connection directly to Deepgram."""
+        headers = {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
+        try:
+            self.ws = await websockets.connect(DEEPGRAM_STT_URL, extra_headers=headers)
+            logger.info("✓ Deepgram STT connected")
+        except Exception as e:
+            logger.error(f"✗ Deepgram STT connection failed: {e}")
+            raise
 
-    async def send_audio(self, audio_bytes: bytes):
-        """Forward raw mulaw audio bytes to Deepgram."""
+    async def send_audio(self, chunk: bytes):
+        """Forwards raw mulaw audio frames down to Deepgram."""
         if self.ws:
             try:
-                await self.ws.send(audio_bytes)
+                await self.ws.send(chunk)
             except Exception as e:
-                logger.error(f"STT send error: {e}")
+                logger.error(f"[STT] Error sending audio chunk: {e}")
 
     async def receive_transcripts(self):
-        """
-        Listen for transcript messages from Deepgram.
-        Calls on_transcript() when a final transcript arrives.
-        Run this as a concurrent asyncio task.
-        """
+        """Asynchronously listens for finalized transcription intervals."""
+        if not self.ws:
+            return
+
         try:
             async for message in self.ws:
-                result = json.loads(message)
-                transcript = (
-                    result.get("channel", {})
-                    .get("alternatives", [{}])[0]
-                    .get("transcript", "")
-                    .strip()
-                )
-                is_final = result.get("is_final", False)
+                data = json.loads(message)
+                channel = data.get("channel", {})
+                alternatives = channel.get("alternatives", [{}])
+                transcript = alternatives[0].get("transcript", "").strip()
 
-                if transcript and is_final:
+                # Only fire callback if it's the final sentence structure chunk
+                if data.get("is_final") and transcript:
                     logger.info(f"[STT] Caller said: {transcript}")
                     await self.on_transcript(transcript)
 
-        except websockets.exceptions.ConnectionClosed:
-            logger.info("Deepgram STT connection closed")
         except Exception as e:
-            logger.error(f"STT receive error: {e}")
+            logger.error(f"[STT] Error receiving transcript stream data: {e}")
+        finally:
+            logger.info("Deepgram STT disconnected")
 
     async def close(self):
-        """Close the Deepgram WebSocket cleanly."""
+        """Gracefully tears down the WebSocket layer connection frame."""
         if self.ws:
             try:
+                # Send empty closing data block per Deepgram specs
+                await self.ws.send(json.dumps({"type": "CloseStream"}))
                 await self.ws.close()
-                logger.info("Deepgram STT disconnected")
             except Exception:
                 pass
-
