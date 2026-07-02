@@ -10,16 +10,16 @@ from config import DEEPGRAM_API_KEY
 
 logger = logging.getLogger(__name__)
 
-# CRITICAL CONSTANT MATCH: Enforce the exact name 'DEEPGRAM_STT_URL' expected by main/stt loops
 DEEPGRAM_STT_URL = (
     "wss://api.deepgram.com/v1/listen"
     "?encoding=mulaw"
     "&sample_rate=8000"
     "&channels=1"
     "&model=nova-2"
-    "&language=en-IN"     # Indian English accent profile
-    "&smart_format=true"  # Formats numbers cleanly (e.g., '3570')
-    "&endpointing=500"
+    "&language=en"
+    "&punctuate=true"
+    "&numerals=true"
+    "&endpointing=3000"
     "&interim_results=false"
 )
 
@@ -30,51 +30,56 @@ class DeepgramSTT:
         self.ws = None
 
     async def connect(self):
-        """Opens a persistent secure WebSocket connection directly to Deepgram."""
+        """Opens a persistent WebSocket connection to Deepgram."""
         headers = {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
         try:
-            self.ws = await websockets.connect(DEEPGRAM_STT_URL, extra_headers=headers)
+            self.ws = await websockets.connect(
+                DEEPGRAM_STT_URL,
+                extra_headers=headers
+            )
             logger.info("✓ Deepgram STT connected")
         except Exception as e:
             logger.error(f"✗ Deepgram STT connection failed: {e}")
             raise
 
     async def send_audio(self, chunk: bytes):
-        """Forwards raw mulaw audio frames down to Deepgram."""
+        """Forward raw mulaw audio bytes to Deepgram."""
         if self.ws:
             try:
                 await self.ws.send(chunk)
             except Exception as e:
-                logger.error(f"[STT] Error sending audio chunk: {e}")
+                logger.error(f"[STT] Error sending audio: {e}")
 
     async def receive_transcripts(self):
-        """Asynchronously listens for finalized transcription intervals."""
+        """Listen for final transcripts from Deepgram and fire callback."""
         if not self.ws:
             return
 
         try:
             async for message in self.ws:
                 data = json.loads(message)
-                channel = data.get("channel", {})
-                alternatives = channel.get("alternatives", [{}])
-                transcript = alternatives[0].get("transcript", "").strip()
+                transcript = (
+                    data.get("channel", {})
+                    .get("alternatives", [{}])[0]
+                    .get("transcript", "")
+                    .strip()
+                )
 
-                # Only fire callback if it's the final sentence structure chunk
                 if data.get("is_final") and transcript:
                     logger.info(f"[STT] Caller said: {transcript}")
                     await self.on_transcript(transcript)
 
+        except websockets.exceptions.ConnectionClosed:
+            logger.info("Deepgram STT connection closed")
         except Exception as e:
-            logger.error(f"[STT] Error receiving transcript stream data: {e}")
+            logger.error(f"[STT] Error in transcript stream: {e}")
         finally:
             logger.info("Deepgram STT disconnected")
 
     async def close(self):
-        """Gracefully tears down the WebSocket layer connection frame."""
+        """Close the Deepgram WebSocket cleanly."""
         if self.ws:
             try:
-                # Send empty closing data block per Deepgram specs
-                await self.ws.send(json.dumps({"type": "CloseStream"}))
                 await self.ws.close()
             except Exception:
                 pass
