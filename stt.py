@@ -15,14 +15,13 @@ DEEPGRAM_STT_URL = (
     "?encoding=mulaw"
     "&sample_rate=8000"
     "&channels=1"
-    "&model=nova-2"
-    "&language=en"
+    "&model=nova-3"          # was nova-2
+    "&language=multi"        # was en — enables Hindi/English codeswitching
     "&punctuate=true"
     "&numerals=true"
     "&endpointing=3000"
     "&interim_results=false"
 )
-
 
 class DeepgramSTT:
     def __init__(self, on_transcript):
