@@ -19,7 +19,6 @@ logger = logging.getLogger(__name__)
 
 app = FastAPI(title="VoiceHere", version="0.1.0")
 
-
 @app.on_event("startup")
 async def startup_event():
     try:
@@ -86,60 +85,90 @@ async def media_stream(websocket: WebSocket):
     await websocket.accept()
 
     call_id = None
+    stream_id = None
     conversation_history = []
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
+    state = {"is_speaking": False, "response_task": None}
+
+    async def run_response(transcript: str):
+        async with processing_lock:
+            try:
+                response_text, should_escalate = await get_llm_response_dynamic(
+                    transcript, conversation_history
+                )
+                logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
+
+                # THE FIX: actually record the turn
+                conversation_history.append({"role": "user", "content": transcript})
+                conversation_history.append({"role": "assistant", "content": response_text})
+
+                audio = await text_to_speech(response_text)
+                duration = len(audio) / 8000  # mulaw 8kHz mono = 1 byte/sample
+
+                state["is_speaking"] = True
+                await send_audio_to_caller(websocket, audio)
+
+                async def _clear_speaking():
+                    await asyncio.sleep(duration)
+                    state["is_speaking"] = False
+
+                state["speaking_timer"] = asyncio.create_task(_clear_speaking())
+
+                if should_escalate:
+                    logger.info("[ESCALATE] Groq flagged escalation intent.")
+                    await asyncio.sleep(2.5)
+                    await websocket.close()
+
+            except asyncio.CancelledError:
+                if state.get("speaking_timer"):
+                    state["speaking_timer"].cancel()
+                state["is_speaking"] = False
+                logger.info("[BARGE-IN] Response cancelled mid-flight")
+                raise
 
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
             return
-
         await handshake_ready.wait()
 
-        # If already processing a response, skip this transcript to prevent spiraling
         if processing_lock.locked():
             logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
             return
 
-        async with processing_lock:
-            # 1. Ask Groq to dynamically handle response generation and intent flagging via JSON
-            response_text, should_escalate = await get_llm_response_dynamic(transcript, conversation_history)
-            logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
+        state["response_task"] = asyncio.create_task(run_response(transcript))
 
-            # 2. Render text to speech audio frames
-            audio = await text_to_speech(response_text)
-            
-            # 3. Stream generated audio frames back down the wire
-            await send_audio_to_caller(websocket, audio)
+    async def on_speech_started():
+        if state["is_speaking"] and stream_id:
+            logger.info("[BARGE-IN] Caller speaking, clearing audio")
+            await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
+            if state["response_task"]:
+                state["response_task"].cancel()
+            state["is_speaking"] = False
 
-            # 4. Handle LLM-determined dynamic escalation intents immediately
-            if should_escalate:
-                logger.info(f"[ESCALATE] Groq dynamically flagged escalation intent. Dropping stream loop safely.")
-                # Give the outbound audio buffer 2.5 seconds to stream aloud to the caller completely
-                await asyncio.sleep(2.5)
-                await websocket.close()
-                return
-
-    stt = DeepgramSTT(on_transcript=on_transcript)
+    stt = DeepgramSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
     try:
         await stt.connect()
 
         async def receive_from_plivo():
-            nonlocal call_id
+            nonlocal call_id, stream_id
             while True:
                 data = await websocket.receive_text()
                 message = json.loads(data)
                 event = message.get("event")
 
                 if event == "start":
-                    call_id = message.get("callId")
-                    logger.info(f"✓ Call started - Call ID: {call_id}")
-                    
+                    logger.info(f"[DEBUG] raw start payload: {message}")  # confirm shape once, then remove
+                    start_data = message.get("start", message)
+                    call_id = start_data.get("callId")
+                    stream_id = start_data.get("streamId")
+                    logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
+
                     greeting_audio = await text_to_speech(GREETING)
                     await send_audio_to_caller(websocket, greeting_audio)
                     logger.info(f"[TTS] Greeting sent to caller")
-                    
+
                     handshake_ready.set()
 
                 elif event == "media":
@@ -172,7 +201,6 @@ async def media_stream(websocket: WebSocket):
             await websocket.close()
         except Exception:
             pass
-
 
 if __name__ == "__main__":
     import uvicorn

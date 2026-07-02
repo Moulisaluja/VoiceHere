@@ -21,11 +21,13 @@ DEEPGRAM_STT_URL = (
     "&numerals=true"
     "&endpointing=3000"
     "&interim_results=false"
+    "&vad_events=true"       # new — enables SpeechStarted for barge-in
 )
 
 class DeepgramSTT:
-    def __init__(self, on_transcript):
+    def __init__(self, on_transcript, on_speech_started):
         self.on_transcript = on_transcript
+        self.on_speech_started = on_speech_started
         self.ws = None
 
     async def connect(self):
@@ -57,6 +59,10 @@ class DeepgramSTT:
         try:
             async for message in self.ws:
                 data = json.loads(message)
+                if data.get("type") == "SpeechStarted":
+                    await self.on_speech_started()   # new callback, fires barge-in
+                    continue
+                
                 transcript = (
                     data.get("channel", {})
                     .get("alternatives", [{}])[0]
