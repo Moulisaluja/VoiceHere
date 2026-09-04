@@ -34,6 +34,17 @@ async def health_check():
     return {"status": "ok", "service": "voice-agent"}
 
 
+from fastapi.responses import PlainTextResponse
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return PlainTextResponse("VoiceHere running — use /health for full status", status_code=200)
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    # return No Content so browsers don't repeatedly request and log 404s
+    return PlainTextResponse(status_code=204)
+
 def generate_plivo_xml(server_url: str) -> str:
     websocket_url = f"wss://{server_url.replace('https://', '').replace('http://', '')}/media-stream"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
