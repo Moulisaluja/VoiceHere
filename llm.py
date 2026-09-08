@@ -17,7 +17,7 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 
 # Make model names configurable via env
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "llama-3.1-8b-instant")
-LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "")  # optional fallback
+LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "voice_here")  # optional fallback
 
 GREETING = "Thank you for calling. How can I help you today?"
 FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'

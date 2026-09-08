@@ -23,11 +23,13 @@ app = FastAPI(title="VoiceHere", version="0.1.0")
 async def startup_event():
     try:
         config_keys = get_config_keys()
-        logger.info("✓ Configuration loaded successfully")
+        logger.info(f"LLM_MODEL_NAME={getattr(import('llm'), 'LLM_MODEL_NAME', None)!r}, " f"LLM_FALLBACK_MODEL={getattr(import('llm'), 'LLM_FALLBACK_MODEL', None)!r}, " f"GROQ_key_present={bool(getattr(import('llm'), 'GROQ_API_KEY', None))}")
+
     except ValueError as e:
         logger.error(f"✗ Configuration error: {e}")
         raise
 
+logger.info(f"LLM_MODEL_NAME={LLM_MODEL_NAME!r}, LLM_FALLBACK_MODEL={LLM_FALLBACK_MODEL!r}, GROQ_key_present={bool(GROQ_API_KEY)}")
 
 @app.api_route("/health", methods=["GET", "POST"])
 async def health_check():
