@@ -1,5 +1,5 @@
 """
-LLM agent using Groq (llama-3.1-8b-instant).
+LLM agent using Groq.
 Handles conversation history per call and generates voice-appropriate JSON responses.
 """
 
@@ -8,16 +8,26 @@ import re
 import json
 import logging
 import asyncio
+from typing import Tuple, Optional
+
 from groq import Groq
 from config import GROQ_API_KEY
 from shopify import extract_order_number, get_order_by_name
 
 logger = logging.getLogger(__name__)
+
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY is not set; Groq calls will fail until configured.")
+
 groq_client = Groq(api_key=GROQ_API_KEY)
 
 # Make model names configurable via env
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "openai/gpt-oss-120b")
 LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "llama-3.1-8b-instant")  # optional fallback
+
+# Timeouts / limits
+GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "30"))  # seconds
+GROQ_MAX_LOG_CHARS = 2000
 
 GREETING = "Thank you for calling. How can I help you today?"
 FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
@@ -40,7 +50,7 @@ You must return your response as a raw JSON object with exactly two keys:
 
 Example: {"reply": "Let me connect you to our support team right away.", "escalate": true}"""
 
-# _caller_is_spelling_letters unchanged
+
 def _caller_is_spelling_letters(text: str) -> bool:
     tokens = text.lower().split()
     for token in tokens:
@@ -65,11 +75,11 @@ async def _call_groq_create(model: str, messages):
     )
 
 
-async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, bool]:
+async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool]:
     if not user_text or not user_text.strip():
         return "I'm sorry, I didn't hear anything.", False
 
-    detected_order = extract_order_number(user_text)
+    detected_order = await asyncio.to_thread(lambda: extract_order_number(user_text))
     is_spelling = _caller_is_spelling_letters(user_text)
     system_context_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
@@ -119,34 +129,44 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, 
     full_messages_payload = system_context_messages + history + [current_history_turn]
 
     # Try primary model, then fallback on model_not_found
-    model_to_try = LLM_MODEL_NAME
+    model_to_try: Optional[str] = LLM_MODEL_NAME
     tried_models = []
+
     while model_to_try:
         tried_models.append(model_to_try)
+        logger.info("Trying Groq model: %r", model_to_try)
         try:
-            response = await _call_groq_create(model_to_try, full_messages_payload)
+            # Run with timeout to avoid indefinite blocking
+            try:
+                response = await asyncio.wait_for(
+                    _call_groq_create(model_to_try, full_messages_payload),
+                    timeout=GROQ_REQUEST_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.error("[LLM] Groq request timed out for model %s", model_to_try)
+                raise
+
             # Expect response.choices[0].message.content
             raw_content = getattr(response.choices[0].message, "content", None)
             if raw_content is None:
                 # if content isn't where we expect it, dump response for debugging
-                logger.error("[LLM] Unexpected response shape: %s", str(response))
+                logger.error("[LLM] Unexpected response shape: %s", str(response)[:GROQ_MAX_LOG_CHARS])
                 raise ValueError("Unexpected Groq response shape")
             content_text = raw_content.strip()
 
-            # Try to parse JSON; if it fails, fall back gracefully
+            # Try to parse JSON; if it fails, fall back gracefully with non-greedy regex
             try:
                 result_json = json.loads(content_text)
             except Exception:
-                # If response_format=json_object failed, try to parse message text for JSON substring
                 try:
-                    # naive extraction of first {...} block
-                    m = re.search(r"\{.*\}", content_text, re.DOTALL)
+                    m = re.search(r"\{.*?\}", content_text, re.DOTALL)
                     if m:
                         result_json = json.loads(m.group(0))
                     else:
                         raise
                 except Exception as parse_err:
-                    logger.error("[LLM] JSON parse failure for model %s: %s. Raw: %s", model_to_try, parse_err, content_text[:1000])
+                    logger.error("[LLM] JSON parse failure for model %s: %s. Raw (truncated): %s",
+                                 model_to_try, parse_err, content_text[:GROQ_MAX_LOG_CHARS])
                     # fall back to a safe reply
                     reply = "I am sorry, I missed that. Could you repeat?"
                     escalate = False
@@ -165,12 +185,27 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, 
             return reply, escalate
 
         except Exception as e:
-            # Inspect exception for model-not-found style errors
-            err_text = str(e).lower()
-            logger.error("[LLM] Error calling model %s: %s", model_to_try, err_text)
+            # Try to extract provider response body (if present) and log truncated
+            body_text = None
+            try:
+                resp = getattr(e, "response", None)
+                # groq client exceptions may or may not have response/text attributes
+                body_text = getattr(resp, "text", None) or getattr(resp, "body", None)
+            except Exception:
+                body_text = None
+
+            err_text = str(e)
+            if body_text:
+                # include trimmed provider body for diagnosis
+                logger.error("[LLM] Error calling model %s: %s; provider body (truncated): %s",
+                             model_to_try, err_text, str(body_text)[:GROQ_MAX_LOG_CHARS])
+                err_text_lower = (str(body_text) + err_text).lower()
+            else:
+                logger.error("[LLM] Error calling model %s: %s", model_to_try, err_text)
+                err_text_lower = err_text.lower()
 
             # If it's a model not found error, try fallback model if provided and not tried yet
-            if ("model_not_found" in err_text or "does not exist" in err_text or "model not found" in err_text) and LLM_FALLBACK_MODEL and LLM_FALLBACK_MODEL not in tried_models:
+            if ("model_not_found" in err_text_lower or "does not exist" in err_text_lower or "model not found" in err_text_lower) and LLM_FALLBACK_MODEL and LLM_FALLBACK_MODEL not in tried_models:
                 logger.warning("[LLM] Model %s not found or inaccessible. Trying fallback model %s", model_to_try, LLM_FALLBACK_MODEL)
                 model_to_try = LLM_FALLBACK_MODEL
                 continue
