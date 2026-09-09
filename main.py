@@ -13,7 +13,7 @@ from config import get_config_keys, SERVER_URL
 from stt import DeepgramSTT
 from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
-import llm
+import importlib
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -24,17 +24,17 @@ app = FastAPI(title="VoiceHere", version="0.1.0")
 async def startup_event():
     try:
         config_keys = get_config_keys()
-        logger.info(f"LLM_MODEL_NAME={getattr(import('llm'), 'LLM_MODEL_NAME', None)!r}, " f"LLM_FALLBACK_MODEL={getattr(import('llm'), 'LLM_FALLBACK_MODEL', None)!r}, " f"GROQ_key_present={bool(getattr(import('llm'), 'GROQ_API_KEY', None))}")
-
+        llm_mod = importlib.import_module("llm")
+        logger.info(
+            f"LLM_MODEL_NAME={getattr(llm_mod, 'LLM_MODEL_NAME', None)!r}, "
+            f"LLM_FALLBACK_MODEL={getattr(llm_mod, 'LLM_FALLBACK_MODEL', None)!r}, "
+            f"GROQ_key_present={bool(getattr(llm_mod, 'GROQ_API_KEY', None))}"
+        )
     except ValueError as e:
         logger.error(f"✗ Configuration error: {e}")
         raise
 
-logger.info(
-    f"LLM_MODEL_NAME={getattr(llm, 'LLM_MODEL_NAME', None)!r}, "
-    f"LLM_FALLBACK_MODEL={getattr(llm, 'LLM_FALLBACK_MODEL', None)!r}, "
-    f"GROQ_key_present={bool(getattr(llm, 'GROQ_API_KEY', None))}"
-)
+
 
 @app.api_route("/health", methods=["GET", "POST"])
 async def health_check():
