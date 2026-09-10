@@ -31,6 +31,9 @@ GROQ_MAX_LOG_CHARS = 2000
 GROQ_JSON_MAX_TOKENS = int(os.getenv("GROQ_JSON_MAX_TOKENS", "260"))
 GROQ_JSON_RETRY_MAX_TOKENS = int(os.getenv("GROQ_JSON_RETRY_MAX_TOKENS", "180"))
 GROQ_TEXT_FALLBACK_MAX_TOKENS = int(os.getenv("GROQ_TEXT_FALLBACK_MAX_TOKENS", "90"))
+GROQ_TOKEN_HARD_CAP = int(os.getenv("GROQ_TOKEN_HARD_CAP", "512"))
+GROQ_HISTORY_MAX_MESSAGES = int(os.getenv("GROQ_HISTORY_MAX_MESSAGES", "12"))
+GROQ_USER_TEXT_MAX_CHARS = int(os.getenv("GROQ_USER_TEXT_MAX_CHARS", "600"))
 
 GREETING = "Thank you for calling. How can I help you today?"
 FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
@@ -110,9 +113,34 @@ def _is_json_generation_failure(err_text: str) -> bool:
     return "json_validate_failed" in lowered or "failed to generate json" in lowered
 
 
+def _bounded_max_tokens(value: int, *, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    parsed = max(32, parsed)
+    return min(parsed, GROQ_TOKEN_HARD_CAP)
+
+
+def _coerce_agent_json(payload: Optional[dict]) -> Optional[dict]:
+    if not isinstance(payload, dict):
+        return None
+    if "reply" not in payload or "escalate" not in payload:
+        return None
+    reply = payload.get("reply")
+    if not isinstance(reply, str):
+        return None
+    return {
+        "reply": reply.strip() or "How else can I help you today?",
+        "escalate": bool(payload.get("escalate", False)),
+    }
+
+
 async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool]:
     if not user_text or not user_text.strip():
         return "I'm sorry, I didn't hear anything.", False
+    user_text = user_text.strip()[:GROQ_USER_TEXT_MAX_CHARS]
+    history_for_prompt = history[-GROQ_HISTORY_MAX_MESSAGES:] if GROQ_HISTORY_MAX_MESSAGES > 0 else []
 
     detected_order = await asyncio.to_thread(lambda: extract_order_number(user_text))
     is_spelling = _caller_is_spelling_letters(user_text)
@@ -161,7 +189,7 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
             })
 
     current_history_turn = {"role": "user", "content": user_text}
-    full_messages_payload = system_context_messages + history + [current_history_turn]
+    full_messages_payload = system_context_messages + history_for_prompt + [current_history_turn]
 
     # Try primary model, then fallback on model_not_found
     model_to_try: Optional[str] = LLM_MODEL_NAME
@@ -178,7 +206,7 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                     _call_groq_create(
                         model_to_try,
                         full_messages_payload,
-                        max_tokens=GROQ_JSON_MAX_TOKENS,
+                        max_tokens=_bounded_max_tokens(GROQ_JSON_MAX_TOKENS, default=260),
                         temperature=0.2,
                         response_format={"type": "json_object"},
                     ),
@@ -222,7 +250,7 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                         _call_groq_create(
                             model_to_try,
                             retry_messages,
-                            max_tokens=GROQ_JSON_RETRY_MAX_TOKENS,
+                            max_tokens=_bounded_max_tokens(GROQ_JSON_RETRY_MAX_TOKENS, default=180),
                             temperature=0.0,
                             response_format={"type": "json_object"},
                         ),
@@ -252,7 +280,7 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                                 "role": "system",
                                 "content": "Reply in one short sentence for a live voice call. No markdown.",
                             }],
-                            max_tokens=GROQ_TEXT_FALLBACK_MAX_TOKENS,
+                            max_tokens=_bounded_max_tokens(GROQ_TEXT_FALLBACK_MAX_TOKENS, default=90),
                             temperature=0.1,
                             response_format=None,
                         ),
@@ -273,8 +301,14 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                     history.append({"role": "assistant", "content": "I am sorry, I missed that. Could you repeat?"})
                     return "I am sorry, I missed that. Could you repeat?", False
 
-            reply = result_json.get("reply", "How else can I help you today?")
-            escalate = bool(result_json.get("escalate", False))
+            normalized_json = _coerce_agent_json(result_json)
+            if normalized_json is None:
+                logger.warning("[LLM] Invalid JSON schema from model %s; using safe fallback text", model_to_try)
+                reply = "I am sorry, I missed that. Could you repeat?"
+                escalate = False
+            else:
+                reply = normalized_json["reply"]
+                escalate = normalized_json["escalate"]
 
             # Update history
             history.append(current_history_turn)
