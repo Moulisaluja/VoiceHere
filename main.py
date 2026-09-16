@@ -135,8 +135,6 @@ async def media_stream(websocket: WebSocket):
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
     state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True}
-    plivo_receive_task: asyncio.Task | None = None
-    stt_receive_task: asyncio.Task | None = None
 
     async def run_response(transcript: str):
         async with processing_lock:
@@ -145,6 +143,10 @@ async def media_stream(websocket: WebSocket):
                     transcript, conversation_history
                 )
                 logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
+
+                # THE FIX: actually record the turn
+                conversation_history.append({"role": "user", "content": transcript})
+                conversation_history.append({"role": "assistant", "content": response_text})
 
                 played = await play_response_audio_if_active(websocket, response_text, state)
                 if not played:
@@ -158,11 +160,8 @@ async def media_stream(websocket: WebSocket):
             except asyncio.CancelledError:
                 cancel_task(state.get("speaking_timer"))
                 state["is_speaking"] = False
-                state["response_task"] = None
                 logger.info("[BARGE-IN] Response cancelled mid-flight")
                 raise
-            finally:
-                state["response_task"] = None
 
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
@@ -222,20 +221,12 @@ async def media_stream(websocket: WebSocket):
                     logger.info(f"✓ Call ended - Call ID: {call_id}")
                     state["call_active"] = False
                     cancel_task(state.get("response_task"))
-                    cancel_task(state.get("speaking_timer"))
                     break
 
-        plivo_receive_task = asyncio.create_task(receive_from_plivo())
-        stt_receive_task = asyncio.create_task(stt.receive_transcripts())
-        done, pending = await asyncio.wait(
-            {plivo_receive_task, stt_receive_task},
-            return_when=asyncio.FIRST_COMPLETED,
+        await asyncio.gather(
+            receive_from_plivo(),
+            stt.receive_transcripts()
         )
-        for pending_task in pending:
-            pending_task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        for done_task in done:
-            done_task.result()
 
     except WebSocketDisconnect:
         logger.info("WebSocket disconnected")
@@ -245,8 +236,6 @@ async def media_stream(websocket: WebSocket):
         state["call_active"] = False
         cancel_task(state.get("response_task"))
         cancel_task(state.get("speaking_timer"))
-        cancel_task(plivo_receive_task)
-        cancel_task(stt_receive_task)
         await stt.close()
         try:
             await websocket.close()
