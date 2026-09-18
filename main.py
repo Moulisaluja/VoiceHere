@@ -10,7 +10,7 @@ import base64
 import logging
 import asyncio
 from config import get_config_keys, SERVER_URL
-from stt import DeepgramSTT
+from stt import SarvamSTT
 from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 import importlib
@@ -188,7 +188,7 @@ async def media_stream(websocket: WebSocket):
         cancel_task(state.get("response_task"))
         state["is_speaking"] = False
 
-    stt = DeepgramSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
+    stt = SarvamSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
     try:
         await stt.connect()

@@ -1,90 +1,103 @@
-"""
-Deepgram Speech-to-Text streaming implementation.
-Handles real-time audio forwarding and transcript processing.
-"""
-
-import json
+import asyncio
+import base64
 import logging
-import websockets
-from config import DEEPGRAM_API_KEY
+from typing import Callable, Awaitable
+from sarvamai import AsyncSarvamAI, RealtimeAudioInput, RealtimeEnd
+from config import get_config_keys
 
 logger = logging.getLogger(__name__)
 
-DEEPGRAM_STT_URL = (
-    "wss://api.deepgram.com/v1/listen"
-    "?encoding=mulaw"
-    "&sample_rate=8000"
-    "&channels=1"
-    "&model=nova-3"          # was nova-2
-    "&language=multi"        # was en — enables Hindi/English codeswitching
-    "&punctuate=true"
-    "&numerals=true"
-    "&endpointing=3000"
-    "&interim_results=false"
-    "&vad_events=true"       # new — enables SpeechStarted for barge-in
-)
-
-class DeepgramSTT:
-    def __init__(self, on_transcript, on_speech_started):
+class SarvamSTT:
+    def __init__(self, on_transcript: Callable[[str], Awaitable[None]], on_speech_started: Callable[[], Awaitable[None]]):
         self.on_transcript = on_transcript
         self.on_speech_started = on_speech_started
-        self.ws = None
+        
+        # Load API keys structurally
+        config = get_config_keys()
+        self.api_key = config.get("SARVAM_API_KEY")
+        if not self.api_key:
+            raise ValueError("SARVAM_API_KEY is missing from environment/config")
+            
+        self.client = AsyncSarvamAI(api_subscription_key=self.api_key)
+        self.ws_connection = None
+        self._receive_task = None
+        self._is_connected = False
 
     async def connect(self):
-        """Opens a persistent WebSocket connection to Deepgram."""
-        headers = {"Authorization": f"Token {DEEPGRAM_API_KEY}"}
+        """
+        Establishes a persistent real-time streaming connection to Sarvam AI.
+        """
         try:
-            self.ws = await websockets.connect(
-                DEEPGRAM_STT_URL,
-                extra_headers=headers
-            )
-            logger.info("✓ Deepgram STT connected")
+            # Connect to Sarvam's realtime streaming endpoint using Saaras models
+            self.ws_connection = await self.client.speech_to_text_realtime_streaming.connect(
+                language_code="en-IN",  # Can change to "hi-IN", etc., for Indian languages
+                stream_type="fast"
+            ).__aenter__()
+            
+            self._is_connected = True
+            logger.info("✓ Connected to Sarvam STT Realtime Streaming Channel")
+            
+            # Start background message listener
+            self._receive_task = asyncio.create_task(self._listen_loop())
         except Exception as e:
-            logger.error(f"✗ Deepgram STT connection failed: {e}")
+            logger.error(f"Failed to connect to Sarvam STT: {e}")
             raise
 
-    async def send_audio(self, chunk: bytes):
-        """Forward raw mulaw audio bytes to Deepgram."""
-        if self.ws:
-            try:
-                await self.ws.send(chunk)
-            except Exception as e:
-                logger.error(f"[STT] Error sending audio: {e}")
-
-    async def receive_transcripts(self):
-        """Listen for final transcripts from Deepgram and fire callback."""
-        if not self.ws:
+    async def send_audio(self, audio_bytes: bytes):
+        """
+        Pushes inbound Mu-law/PCM binary streams directly into Sarvam's streaming lane.
+        """
+        if not self._is_connected or not self.ws_connection:
             return
-
         try:
-            async for message in self.ws:
-                data = json.loads(message)
-                if data.get("type") == "SpeechStarted":
-                    await self.on_speech_started()   # new callback, fires barge-in
-                    continue
-                
-                transcript = (
-                    data.get("channel", {})
-                    .get("alternatives", [{}])[0]
-                    .get("transcript", "")
-                    .strip()
-                )
-
-                if data.get("is_final") and transcript:
-                    logger.info(f"[STT] Caller said: {transcript}")
-                    await self.on_transcript(transcript)
-
-        except websockets.exceptions.ConnectionClosed:
-            logger.info("Deepgram STT connection closed")
+            # Sarvam expects payload to be base64 string formatted inside RealtimeAudioInput
+            b64_audio = base64.b64encode(audio_bytes).decode("utf-8")
+            await self.ws_connection.send_realtime_audio_input(
+                RealtimeAudioInput(audio=b64_audio)
+            )
         except Exception as e:
-            logger.error(f"[STT] Error in transcript stream: {e}")
-        finally:
-            logger.info("Deepgram STT disconnected")
+            logger.debug(f"Error streaming audio to Sarvam: {e}")
 
-    async def close(self):
-        """Close the Deepgram WebSocket cleanly."""
-        if self.ws:
+    async def _listen_loop(self):
+        """
+        Processes incoming transcript updates and structural stream signals.
+        """
+        try:
+            async for message in self.ws_connection:
+                if message.event == "transcript.partial":
+                    # Fire hook immediately if user triggers a voice interrupt (Barge-In)
+                    await self.on_speech_started()
+                    
+                elif message.event == "transcript.final":
+                    text = message.text
+                    if text and text.strip():
+                        logger.info(f"[Sarvam STT] Final Transcript: {text}")
+                        await self.on_transcript(text)
+                        
+                elif message.event == "error":
+                    logger.error(f"Sarvam STT streaming exception ({message.code}): {message.message}")
+                    if message.is_fatal:
+                        break
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error(f"Error inside Sarvam event processing lane: {e}")
+        finally:
+            self._is_connected = False
+
+    async def disconnect(self):
+        """
+        Closes out connections cleanly.
+        """
+        self._is_connected = False
+        if self._receive_task:
+            self._receive_task.cancel()
+        if self.ws_connection:
             try:
-                await self.ws.close()
+                await self.ws_connection.send_realtime_end(RealtimeEnd())
+                # Safely exit context manager loop
+                await self.ws_connection.__aexit__(None, None, None)
             except Exception:
                 pass
+            self.ws_connection = None
+        logger.info("Sarvam STT connection cleaned up completely.")
