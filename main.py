@@ -164,6 +164,7 @@ async def media_stream(websocket: WebSocket):
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
             return
+        
         await handshake_ready.wait()
 
         if state["is_speaking"]:
@@ -173,7 +174,6 @@ async def media_stream(websocket: WebSocket):
             if state.get("speaking_timer"):
                 state["speaking_timer"].cancel()
             state["is_speaking"] = False
-            # no task.cancel() here — audio is already sent, clearAudio alone stops playback
 
         if processing_lock.locked():
             logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
