@@ -20,22 +20,27 @@ async def text_to_speech(text: str) -> bytes:
         return b""
 
     try:
-        # Request Mu-law 8000 Hz structure directly from Sarvam Bulbul v3
+        # Request native 8000Hz Mu-law chunks straight from the engine
         response = client.text_to_speech.convert(
             text=text,
             model="bulbul:v3",
             language_code="en-IN",       # Set to "hi-IN" if your agent speaks Hindi
             speaker="shubh",             # Choose from: shubh, aditya, ritu, priya, neha, etc.
-            speech_sample_rate=8000,     # Matches Plivo telephony stream constraints
-            output_audio_codec="mulaw"   # Direct telephony-native output 
+            speech_sample_rate=8000,     # Force 8kHz to match telephony constraints
+            output_audio_codec="mulaw"   # Returns raw headerless mu-law inside base64 string
         )
         
-        # Sarvam packages generated turns into an array of base64 strings
+        # Sarvam packages generated chunks inside a list under the .audios attribute
         if hasattr(response, "audios") and response.audios:
-            combined_audio = "".join(response.audios)
-            return base64.b64decode(combined_audio)
+            # Combine all string fragments into one cohesive sequence
+            combined_base64 = "".join(response.audios)
+            # Safely unpack the base64 string into raw binary bytes
+            raw_mulaw_bytes = base64.b64decode(combined_base64)
+            
+            logger.info(f"[Sarvam TTS] Successfully decoded {len(raw_mulaw_bytes)} raw mulaw bytes.")
+            return raw_mulaw_bytes
         
-        logger.error("[Sarvam TTS] No audio payloads returned in response object.")
+        logger.error("[Sarvam TTS] Empty payload returned from endpoint response.")
         return b""
 
     except Exception as e:
