@@ -1,17 +1,36 @@
 """
-LLM agent using Groq (llama-3.1-8b-instant).
+LLM agent using Groq.
 Handles conversation history per call and generates voice-appropriate JSON responses.
 """
 
+import os
 import re
 import json
 import logging
+import asyncio
+from typing import Tuple, Optional
+
 from groq import Groq
 from config import GROQ_API_KEY
 from shopify import extract_order_number, get_order_by_name
 
 logger = logging.getLogger(__name__)
+
+if not GROQ_API_KEY:
+    logger.warning("GROQ_API_KEY is not set; Groq calls will fail until configured.")
+
 groq_client = Groq(api_key=GROQ_API_KEY)
+
+# Make model names configurable via env
+LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "openai/gpt-oss-120b")
+LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "llama-3.1-8b-instant")  # optional fallback
+
+# Timeouts / limits
+GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "30"))  # seconds
+GROQ_MAX_LOG_CHARS = 2000
+GROQ_JSON_MAX_TOKENS = int(os.getenv("GROQ_JSON_MAX_TOKENS", "260"))
+GROQ_JSON_RETRY_MAX_TOKENS = int(os.getenv("GROQ_JSON_RETRY_MAX_TOKENS", "180"))
+GROQ_TEXT_FALLBACK_MAX_TOKENS = int(os.getenv("GROQ_TEXT_FALLBACK_MAX_TOKENS", "90"))
 
 GREETING = "Thank you for calling. How can I help you today?"
 FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
@@ -34,12 +53,13 @@ You must return your response as a raw JSON object with exactly two keys:
 
 Example: {"reply": "Let me connect you to our support team right away.", "escalate": true}"""
 
+STRICT_JSON_RETRY_PROMPT = (
+    'Return ONLY compact valid JSON with exactly this schema: {"reply":"string","escalate":false}. '
+    "No markdown, no extra keys, and keep reply to one short sentence for a voice call."
+)
+
 
 def _caller_is_spelling_letters(text: str) -> bool:
-    """
-    Detect if caller is spelling out individual letters like 'P T S D'.
-    Returns True only if single letters appear that are not part of safe words.
-    """
     tokens = text.lower().split()
     for token in tokens:
         token_clean = token.strip(".,!?")
@@ -48,17 +68,53 @@ def _caller_is_spelling_letters(text: str) -> bool:
     return False
 
 
-async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, bool]:
+async def _call_groq_create(
+    model: str,
+    messages,
+    *,
+    max_tokens: int,
+    temperature: float,
+    response_format: Optional[dict] = None,
+):
     """
-    Generate agent response using Groq LLM JSON mode, injecting live Shopify data when needed.
+    Run the (blocking) groq create call in a thread to avoid blocking the event loop.
+    Returns the raw response object from the Groq client.
+    """
+    request_kwargs = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+    }
+    if response_format:
+        request_kwargs["response_format"] = response_format
 
-    Returns:
-        tuple: (reply_text, escalate_boolean)
-    """
+    return await asyncio.to_thread(groq_client.chat.completions.create, **request_kwargs)
+
+
+def _parse_response_json(content_text: str) -> Optional[dict]:
+    try:
+        return json.loads(content_text)
+    except Exception:
+        try:
+            m = re.search(r"\{.*\}", content_text, re.DOTALL)
+            if m:
+                return json.loads(m.group(0))
+        except Exception:
+            return None
+    return None
+
+
+def _is_json_generation_failure(err_text: str) -> bool:
+    lowered = err_text.lower()
+    return "json_validate_failed" in lowered or "failed to generate json" in lowered
+
+
+async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool]:
     if not user_text or not user_text.strip():
         return "I'm sorry, I didn't hear anything.", False
 
-    detected_order = extract_order_number(user_text)
+    detected_order = await asyncio.to_thread(lambda: extract_order_number(user_text))
     is_spelling = _caller_is_spelling_letters(user_text)
     system_context_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 
@@ -107,26 +163,159 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> tuple[str, 
     current_history_turn = {"role": "user", "content": user_text}
     full_messages_payload = system_context_messages + history + [current_history_turn]
 
-    try:
-        response = groq_client.chat.completions.create(
-            model="llama-3.1-8b-instant",
-            messages=full_messages_payload,
-            max_tokens=150,
-            temperature=0.2,
-            response_format={"type": "json_object"}  # Forces Groq to return clean JSON structure
-        )
+    # Try primary model, then fallback on model_not_found
+    model_to_try: Optional[str] = LLM_MODEL_NAME
+    tried_models = []
 
-        result_json = json.loads(response.choices[0].message.content.strip())
-        reply = result_json.get("reply", "How else can I help you today?")
-        escalate = result_json.get("escalate", False)
+    while model_to_try:
+        tried_models.append(model_to_try)
+        logger.info("Trying Groq model: %r", model_to_try)
+        try:
+            retry_json_mode = False
+            # Run with timeout to avoid indefinite blocking
+            try:
+                response = await asyncio.wait_for(
+                    _call_groq_create(
+                        model_to_try,
+                        full_messages_payload,
+                        max_tokens=GROQ_JSON_MAX_TOKENS,
+                        temperature=0.2,
+                        response_format={"type": "json_object"},
+                    ),
+                    timeout=GROQ_REQUEST_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                logger.error("[LLM] Groq request timed out for model %s", model_to_try)
+                raise
+            except asyncio.CancelledError:
+                logger.info("[LLM] Request cancelled for model %s", model_to_try)
+                raise
+            except Exception as json_mode_err:
+                err_text = str(json_mode_err)
+                if _is_json_generation_failure(err_text):
+                    logger.warning("[LLM] JSON mode failed for model %s, retrying with stricter prompt", model_to_try)
+                    retry_json_mode = True
+                    response = None
+                else:
+                    raise
 
-        # Update history with clean text representation
-        history.append(current_history_turn)
-        history.append({"role": "assistant", "content": reply})
+            result_json = None
+            if response is not None:
+                raw_content = getattr(response.choices[0].message, "content", None)
+                if raw_content is None:
+                    logger.error("[LLM] Unexpected response shape: %s", str(response)[:GROQ_MAX_LOG_CHARS])
+                    raise ValueError("Unexpected Groq response shape")
+                content_text = raw_content.strip()
+                result_json = _parse_response_json(content_text)
+                if result_json is None:
+                    logger.warning(
+                        "[LLM] JSON parse failure for model %s, retrying strict JSON. Raw (truncated): %s",
+                        model_to_try,
+                        content_text[:GROQ_MAX_LOG_CHARS],
+                    )
+                    retry_json_mode = True
 
-        logger.info(f"[LLM] Agent: {reply[:80]} | Escalated: {escalate}")
-        return reply, escalate
+            if retry_json_mode:
+                retry_messages = full_messages_payload + [{"role": "system", "content": STRICT_JSON_RETRY_PROMPT}]
+                try:
+                    retry_response = await asyncio.wait_for(
+                        _call_groq_create(
+                            model_to_try,
+                            retry_messages,
+                            max_tokens=GROQ_JSON_RETRY_MAX_TOKENS,
+                            temperature=0.0,
+                            response_format={"type": "json_object"},
+                        ),
+                        timeout=GROQ_REQUEST_TIMEOUT,
+                    )
+                    retry_raw = getattr(retry_response.choices[0].message, "content", None)
+                    retry_text = (retry_raw or "").strip()
+                    result_json = _parse_response_json(retry_text)
+                    if result_json is None:
+                        logger.warning(
+                            "[LLM] Strict JSON retry also malformed for model %s. Falling back to plain text.",
+                            model_to_try,
+                        )
+                except asyncio.CancelledError:
+                    logger.info("[LLM] Strict JSON retry cancelled for model %s", model_to_try)
+                    raise
+                except Exception as retry_err:
+                    logger.warning("[LLM] Strict JSON retry failed for model %s: %s", model_to_try, retry_err)
 
-    except Exception as e:
-        logger.error(f"[LLM] Groq/JSON parsing error: {e}")
-        return "I am sorry, I missed that. Could you repeat?", False
+            if result_json is None:
+                try:
+                    fallback_response = await asyncio.wait_for(
+                        _call_groq_create(
+                            model_to_try,
+                            full_messages_payload
+                            + [{
+                                "role": "system",
+                                "content": "Reply in one short sentence for a live voice call. No markdown.",
+                            }],
+                            max_tokens=GROQ_TEXT_FALLBACK_MAX_TOKENS,
+                            temperature=0.1,
+                            response_format=None,
+                        ),
+                        timeout=GROQ_REQUEST_TIMEOUT,
+                    )
+                    fallback_raw = getattr(fallback_response.choices[0].message, "content", None)
+                    fallback_text = (fallback_raw or "").strip() or "I am sorry, I missed that. Could you repeat?"
+                    history.append(current_history_turn)
+                    history.append({"role": "assistant", "content": fallback_text})
+                    logger.info("[LLM] Using plain-text fallback response for model %s", model_to_try)
+                    return fallback_text, False
+                except asyncio.CancelledError:
+                    logger.info("[LLM] Plain-text fallback cancelled for model %s", model_to_try)
+                    raise
+                except Exception as fallback_err:
+                    logger.warning("[LLM] Plain-text fallback failed for model %s: %s", model_to_try, fallback_err)
+                    history.append(current_history_turn)
+                    history.append({"role": "assistant", "content": "I am sorry, I missed that. Could you repeat?"})
+                    return "I am sorry, I missed that. Could you repeat?", False
+
+            reply = result_json.get("reply", "How else can I help you today?")
+            escalate = bool(result_json.get("escalate", False))
+
+            # Update history
+            history.append(current_history_turn)
+            history.append({"role": "assistant", "content": reply})
+
+            logger.info(f"[LLM] Agent (model={model_to_try}): {reply[:80]} | Escalated: {escalate}")
+            return reply, escalate
+
+        except asyncio.CancelledError:
+            logger.info("[LLM] Cancelled while processing model %s", model_to_try)
+            raise
+        except Exception as e:
+            # Try to extract provider response body (if present) and log truncated
+            body_text = None
+            try:
+                resp = getattr(e, "response", None)
+                # groq client exceptions may or may not have response/text attributes
+                body_text = getattr(resp, "text", None) or getattr(resp, "body", None)
+            except Exception:
+                body_text = None
+
+            err_text = str(e)
+            if body_text:
+                # include trimmed provider body for diagnosis
+                logger.error("[LLM] Error calling model %s: %s; provider body (truncated): %s",
+                             model_to_try, err_text, str(body_text)[:GROQ_MAX_LOG_CHARS])
+                err_text_lower = (str(body_text) + err_text).lower()
+            else:
+                logger.error("[LLM] Error calling model %s: %s", model_to_try, err_text)
+                err_text_lower = err_text.lower()
+
+            # If it's a model not found error, try fallback model if provided and not tried yet
+            if ("model_not_found" in err_text_lower or "does not exist" in err_text_lower or "model not found" in err_text_lower) and LLM_FALLBACK_MODEL and LLM_FALLBACK_MODEL not in tried_models:
+                logger.warning("[LLM] Model %s not found or inaccessible. Trying fallback model %s", model_to_try, LLM_FALLBACK_MODEL)
+                model_to_try = LLM_FALLBACK_MODEL
+                continue
+            else:
+                # For other errors, return a safe spoken reply so the call continues
+                logger.exception("[LLM] Groq/JSON parsing error or other failure")
+                return "I am sorry, I missed that. Could you repeat?", False
+
+    # If we exit loop with no successful response:
+    logger.error("[LLM] All models failed: %s", tried_models)
+    return "I am sorry, I missed that. Could you repeat?", False

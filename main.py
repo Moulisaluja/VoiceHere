@@ -13,26 +13,49 @@ from config import get_config_keys, SERVER_URL
 from stt import DeepgramSTT
 from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
+import importlib
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="VoiceHere", version="0.1.0")
 
+
+def cancel_task(task: asyncio.Task | None):
+    if task and not task.done():
+        task.cancel()
+
 @app.on_event("startup")
 async def startup_event():
     try:
         config_keys = get_config_keys()
-        logger.info("✓ Configuration loaded successfully")
+        llm_mod = importlib.import_module("llm")
+        logger.info(
+            f"LLM_MODEL_NAME={getattr(llm_mod, 'LLM_MODEL_NAME', None)!r}, "
+            f"LLM_FALLBACK_MODEL={getattr(llm_mod, 'LLM_FALLBACK_MODEL', None)!r}, "
+            f"GROQ_key_present={bool(getattr(llm_mod, 'GROQ_API_KEY', None))}"
+        )
     except ValueError as e:
         logger.error(f"✗ Configuration error: {e}")
         raise
+
 
 
 @app.api_route("/health", methods=["GET", "POST"])
 async def health_check():
     return {"status": "ok", "service": "voice-agent"}
 
+
+from fastapi.responses import PlainTextResponse
+
+@app.get("/", include_in_schema=False)
+async def root():
+    return PlainTextResponse("VoiceHere running — use /health for full status", status_code=200)
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon():
+    # return No Content so browsers don't repeatedly request and log 404s
+    return PlainTextResponse(status_code=204)
 
 def generate_plivo_xml(server_url: str) -> str:
     websocket_url = f"wss://{server_url.replace('https://', '').replace('http://', '')}/media-stream"
@@ -76,6 +99,28 @@ async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
     await websocket.send_json(message)
 
 
+async def play_response_audio_if_active(websocket: WebSocket, response_text: str, state: dict) -> bool:
+    if not state.get("call_active"):
+        logger.info("[LLM] Call inactive, skipping TTS playback")
+        return False
+
+    audio = await text_to_speech(response_text)
+    if not state.get("call_active"):
+        logger.info("[LLM] Call ended before playback, dropping generated audio")
+        return False
+
+    duration = len(audio) / 8000  # mulaw 8kHz mono = 1 byte/sample
+    state["is_speaking"] = True
+    await send_audio_to_caller(websocket, audio)
+
+    async def _clear_speaking():
+        await asyncio.sleep(duration)
+        state["is_speaking"] = False
+
+    state["speaking_timer"] = asyncio.create_task(_clear_speaking())
+    return True
+
+
 # ============================================================================
 # WEBSOCKET: Media Stream (Audio Bidirectional)
 # ============================================================================
@@ -89,7 +134,7 @@ async def media_stream(websocket: WebSocket):
     conversation_history = []
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
-    state = {"is_speaking": False, "response_task": None}
+    state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True}
 
     async def run_response(transcript: str):
         async with processing_lock:
@@ -103,17 +148,9 @@ async def media_stream(websocket: WebSocket):
                 conversation_history.append({"role": "user", "content": transcript})
                 conversation_history.append({"role": "assistant", "content": response_text})
 
-                audio = await text_to_speech(response_text)
-                duration = len(audio) / 8000  # mulaw 8kHz mono = 1 byte/sample
-
-                state["is_speaking"] = True
-                await send_audio_to_caller(websocket, audio)
-
-                async def _clear_speaking():
-                    await asyncio.sleep(duration)
-                    state["is_speaking"] = False
-
-                state["speaking_timer"] = asyncio.create_task(_clear_speaking())
+                played = await play_response_audio_if_active(websocket, response_text, state)
+                if not played:
+                    return
 
                 if should_escalate:
                     logger.info("[ESCALATE] Groq flagged escalation intent.")
@@ -121,8 +158,7 @@ async def media_stream(websocket: WebSocket):
                     await websocket.close()
 
             except asyncio.CancelledError:
-                if state.get("speaking_timer"):
-                    state["speaking_timer"].cancel()
+                cancel_task(state.get("speaking_timer"))
                 state["is_speaking"] = False
                 logger.info("[BARGE-IN] Response cancelled mid-flight")
                 raise
@@ -142,9 +178,8 @@ async def media_stream(websocket: WebSocket):
         if state["is_speaking"] and stream_id:
             logger.info("[BARGE-IN] Caller speaking, clearing audio")
             await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
-            if state["response_task"]:
-                state["response_task"].cancel()
-            state["is_speaking"] = False
+        cancel_task(state.get("response_task"))
+        state["is_speaking"] = False
 
     stt = DeepgramSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
@@ -184,6 +219,8 @@ async def media_stream(websocket: WebSocket):
 
                 elif event == "stop":
                     logger.info(f"✓ Call ended - Call ID: {call_id}")
+                    state["call_active"] = False
+                    cancel_task(state.get("response_task"))
                     break
 
         await asyncio.gather(
@@ -196,6 +233,9 @@ async def media_stream(websocket: WebSocket):
     except Exception as e:
         logger.error(f"Error in media stream: {e}")
     finally:
+        state["call_active"] = False
+        cancel_task(state.get("response_task"))
+        cancel_task(state.get("speaking_timer"))
         await stt.close()
         try:
             await websocket.close()
