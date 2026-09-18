@@ -66,10 +66,28 @@ def generate_plivo_xml(server_url: str) -> str:
 """.strip()
 
 
+def caller_wants_to_disconnect(text: str) -> bool:
+    text = text.lower()
+
+    phrases = [
+        "goodbye",
+        "good bye",
+        "hang up",
+        "disconnect",
+        "end the call",
+        "that's all",
+        "that is all",
+        "i'm done",
+        "no more questions",
+    ]
+
+    return any(phrase in text for phrase in phrases)
+    
 @app.post("/incoming-call")
 async def incoming_call():
     xml_response = generate_plivo_xml(SERVER_URL)
     return PlainTextResponse(xml_response, media_type="application/xml")
+
 
 
 # ============================================================================
@@ -150,9 +168,10 @@ async def media_stream(websocket: WebSocket):
                 if not played:
                     return
 
-                if should_escalate:
+                if should_escalate or caller_wants_to_disconnect(transcript):
                     logger.info("[ESCALATE] Groq flagged escalation intent.")
                     await asyncio.sleep(2.5)
+                    state["call_active"] = False
                     await websocket.close()
 
             except asyncio.CancelledError:
