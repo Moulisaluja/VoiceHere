@@ -10,7 +10,7 @@ import base64
 import logging
 import asyncio
 from config import get_config_keys, SERVER_URL
-from stt import DeepgramSTT
+from stt import SarvamSTT
 from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 import importlib
@@ -45,8 +45,6 @@ async def startup_event():
 async def health_check():
     return {"status": "ok", "service": "voice-agent"}
 
-
-from fastapi.responses import PlainTextResponse
 
 @app.get("/", include_in_schema=False)
 async def root():
@@ -168,81 +166,79 @@ async def media_stream(websocket: WebSocket):
             return
         await handshake_ready.wait()
 
+        if state["is_speaking"]:
+            logger.info(f"[BARGE-IN] Real speech during playback: {transcript[:40]}")
+            if stream_id:
+                await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
+            if state.get("speaking_timer"):
+                state["speaking_timer"].cancel()
+            state["is_speaking"] = False
+            # no task.cancel() here — audio is already sent, clearAudio alone stops playback
+
         if processing_lock.locked():
             logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
             return
 
         state["response_task"] = asyncio.create_task(run_response(transcript))
 
+
     async def on_speech_started():
-        if state["is_speaking"] and stream_id:
-            logger.info("[BARGE-IN] Caller speaking, clearing audio")
-            await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
+        # informational only now — can't distinguish noise from real speech on its own
+        logger.debug("[VAD] SpeechStarted detected")
         cancel_task(state.get("response_task"))
         state["is_speaking"] = False
 
-    stt = DeepgramSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
+    stt = SarvamSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
     try:
         await stt.connect()
 
         async def receive_from_plivo():
             nonlocal call_id, stream_id
-            while True:
-                data = await websocket.receive_text()
-                message = json.loads(data)
-                event = message.get("event")
+            try:
+                while True:
+                    data = await websocket.receive_text()
+                    message = json.loads(data)
+                    event = message.get("event")
 
-                if event == "start":
-                    logger.info(f"[DEBUG] raw start payload: {message}")  # confirm shape once, then remove
-                    start_data = message.get("start", message)
-                    call_id = start_data.get("callId")
-                    stream_id = start_data.get("streamId")
-                    logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
+                    if event == "start":
+                        logger.info(f"[DEBUG] raw start payload: {message}")  # confirm shape once, then remove
+                        start_data = message.get("start", message)
+                        call_id = start_data.get("callId")
+                        stream_id = start_data.get("streamId")
+                        logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
 
-                    greeting_audio = await text_to_speech(GREETING)
-                    await send_audio_to_caller(websocket, greeting_audio)
-                    logger.info(f"[TTS] Greeting sent to caller")
+                        greeting_audio = await text_to_speech(GREETING)
+                        await send_audio_to_caller(websocket, greeting_audio)
+                        logger.info(f"[TTS] Greeting sent to caller")
 
-                    handshake_ready.set()
+                        handshake_ready.set()
 
-                elif event == "media":
-                    media_data = message.get("media")
-                    if isinstance(media_data, dict):
-                        audio_base64 = media_data.get("payload")
-                    else:
-                        audio_base64 = media_data
+                    elif event == "media":
+                        media_data = message.get("media")
+                        if isinstance(media_data, dict):
+                            audio_base64 = media_data.get("payload")
+                        else:
+                            audio_base64 = media_data
 
-                    if audio_base64:
-                        audio_bytes = base64.b64decode(audio_base64)
-                        await stt.send_audio(audio_bytes)
+                        if audio_base64:
+                            audio_bytes = base64.b64decode(audio_base64)
+                            await stt.send_audio(audio_bytes)
 
-                elif event == "stop":
-                    logger.info(f"✓ Call ended - Call ID: {call_id}")
-                    state["call_active"] = False
-                    cancel_task(state.get("response_task"))
-                    break
+                    elif event == "stop":
+                        logger.info(f"✓ Call ended - Call ID: {call_id}")
+                        break
+            except WebSocketDisconnect:
+                logger.info(f"WebSocket disconnected for Call ID: {call_id}")
+            finally:
+                state["call_active"] = False
+                cancel_task(state.get("response_task"))
+                cancel_task(state.get("speaking_timer"))
 
-        await asyncio.gather(
-            receive_from_plivo(),
-            stt.receive_transcripts()
-        )
+        await receive_from_plivo()
 
-    except WebSocketDisconnect:
-        logger.info("WebSocket disconnected")
     except Exception as e:
-        logger.error(f"Error in media stream: {e}")
+        logger.error(f"Error in media stream loop: {e}")
     finally:
         state["call_active"] = False
-        cancel_task(state.get("response_task"))
-        cancel_task(state.get("speaking_timer"))
-        await stt.close()
-        try:
-            await websocket.close()
-        except Exception:
-            pass
-
-if __name__ == "__main__":
-    import uvicorn
-    from config import PORT
-    uvicorn.run(app, host="0.0.0.0", port=PORT)
+        await stt.disconnect()
