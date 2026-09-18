@@ -130,21 +130,27 @@ async def media_stream(websocket: WebSocket):
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
             return
-        await handshake_ready.wait()
+    await handshake_ready.wait()
 
-        if processing_lock.locked():
-            logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
-            return
-
-        state["response_task"] = asyncio.create_task(run_response(transcript))
-
-    async def on_speech_started():
-        if state["is_speaking"] and stream_id:
-            logger.info("[BARGE-IN] Caller speaking, clearing audio")
+    if state["is_speaking"]:
+        logger.info(f"[BARGE-IN] Real speech during playback: {transcript[:40]}")
+        if stream_id:
             await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
-            if state["response_task"]:
-                state["response_task"].cancel()
-            state["is_speaking"] = False
+        if state.get("speaking_timer"):
+            state["speaking_timer"].cancel()
+        state["is_speaking"] = False
+        # no task.cancel() here — audio is already sent, clearAudio alone stops playback
+
+    if processing_lock.locked():
+        logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
+        return
+
+    state["response_task"] = asyncio.create_task(run_response(transcript))
+
+
+async def on_speech_started():
+    # informational only now — can't distinguish noise from real speech on its own
+    logger.debug("[VAD] SpeechStarted detected")
 
     stt = DeepgramSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
