@@ -79,6 +79,8 @@ def caller_wants_to_disconnect(text: str) -> bool:
         "that is all",
         "i'm done",
         "no more questions",
+        "okay bye",
+        "bye"
     ]
 
     return any(phrase in text for phrase in phrases)
