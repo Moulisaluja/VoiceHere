@@ -1,9 +1,9 @@
+import os  # ← Add this import at the top
 import asyncio
 import base64
 import logging
 from typing import Callable, Awaitable
 from sarvamai import AsyncSarvamAI, RealtimeAudioInput, RealtimeEnd
-from config import get_config_keys
 
 logger = logging.getLogger(__name__)
 
@@ -12,9 +12,9 @@ class SarvamSTT:
         self.on_transcript = on_transcript
         self.on_speech_started = on_speech_started
         
-        # Load API keys structurally
-        config = get_config_keys()
-        self.api_key = config.get("SARVAM_API_KEY")
+        # FIX: Read directly from the environment variables instead of using the broken config helper
+        self.api_key = os.environ.get("SARVAM_API_KEY")
+        
         if not self.api_key:
             raise ValueError("SARVAM_API_KEY is missing from environment/config")
             
@@ -22,6 +22,7 @@ class SarvamSTT:
         self.ws_connection = None
         self._receive_task = None
         self._is_connected = False
+
 
     async def connect(self):
         """
