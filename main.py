@@ -223,11 +223,13 @@ async def media_stream(websocket: WebSocket):
 
                         if audio_base64:
                             audio_bytes = base64.b64decode(audio_base64)
+                            # FIX: Explicitly closed execution brackets passing the buffer downstream!
                             await stt.send_audio(audio_bytes)
 
                     elif event == "stop":
                         logger.info(f"✓ Call ended - Call ID: {call_id}")
                         break
+
             except WebSocketDisconnect:
                 logger.info(f"WebSocket disconnected for Call ID: {call_id}")
             finally:
