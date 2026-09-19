@@ -65,25 +65,6 @@ def generate_plivo_xml(server_url: str) -> str:
 </Response>
 """.strip()
 
-
-def caller_wants_to_disconnect(text: str) -> bool:
-    text = text.lower()
-
-    phrases = [
-        "goodbye",
-        "good bye",
-        "hang up",
-        "disconnect",
-        "end the call",
-        "that's all",
-        "that is all",
-        "i'm done",
-        "no more questions",
-        "okay bye",
-        "bye"
-    ]
-
-    return any(phrase in text for phrase in phrases)
     
 @app.post("/incoming-call")
 async def incoming_call():
@@ -157,9 +138,9 @@ async def media_stream(websocket: WebSocket):
     async def run_response(transcript: str):
         async with processing_lock:
             try:
-                response_text, should_escalate = await get_llm_response_dynamic(
-                    transcript, conversation_history
-                )
+                response_text, should_escalate, should_end_call = await get_llm_response_dynamic(
+                     transcript, conversation_history
+                 )
                 logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
 
                 # THE FIX: actually record the turn
