@@ -138,25 +138,41 @@ async def media_stream(websocket: WebSocket):
     async def run_response(transcript: str):
         async with processing_lock:
             try:
-                response_text, should_escalate, should_end_call = await get_llm_response_dynamic(
-                     transcript, conversation_history
-                 )
+                response_text, should_escalate, should_end_call = (
+                    await get_llm_response_dynamic(
+                        transcript,
+                        conversation_history,
+                    )
+                )
+    
                 logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
-
-                # THE FIX: actually record the turn
-                conversation_history.append({"role": "user", "content": transcript})
-                conversation_history.append({"role": "assistant", "content": response_text})
-
-                played = await play_response_audio_if_active(websocket, response_text, state)
+    
+                conversation_history.append({
+                    "role": "user",
+                    "content": transcript,
+                })
+                conversation_history.append({
+                    "role": "assistant",
+                    "content": response_text,
+                })
+    
+                played = await play_response_audio_if_active(
+                    websocket,
+                    response_text,
+                    state,
+                )
+    
                 if not played:
                     return
-
-                if caller_wants_to_disconnect(transcript):
-                    logger.info("[CALL_END] Caller requested call termination.")
+    
+                if should_end_call:
+                    logger.info(
+                        "[CALL_END] LLM detected that the caller wants to end the call."
+                    )
                     await asyncio.sleep(2.5)
                     state["call_active"] = False
                     await websocket.close()
-
+    
             except asyncio.CancelledError:
                 cancel_task(state.get("speaking_timer"))
                 state["is_speaking"] = False
