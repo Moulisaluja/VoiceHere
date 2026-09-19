@@ -170,8 +170,8 @@ async def media_stream(websocket: WebSocket):
                 if not played:
                     return
 
-                if should_escalate or caller_wants_to_disconnect(transcript):
-                    logger.info("[ESCALATE] Groq flagged escalation intent.")
+                if caller_wants_to_disconnect(transcript):
+                    logger.info("[CALL_END] Caller requested call termination.")
                     await asyncio.sleep(2.5)
                     state["call_active"] = False
                     await websocket.close()
