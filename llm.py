@@ -719,8 +719,20 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                     history.append({"role": "assistant", "content": "I am sorry, I missed that. Could you repeat?"})
                     return "I am sorry, I missed that. Could you repeat?", False
 
-            reply = result_json.get("reply", "How else can I help you today?")
+            reply = result_json.get("reply")
             escalate = bool(result_json.get("escalate", False))
+
+            # Never allow an empty response to reach TTS.
+            # If the model does not know the answer, provide a spoken fallback
+            # and mark the interaction for escalation.
+            if not isinstance(reply, str) or not reply.strip():
+                reply = (
+                    "I don't have that information available right now. "
+                    "I'll connect you with our support team for further help."
+                )
+                escalate = True
+
+            reply = reply.strip()
 
             # Update history
             history.append(current_history_turn)
@@ -760,8 +772,16 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
             else:
                 # For other errors, return a safe spoken reply so the call continues
                 logger.exception("[LLM] Groq/JSON parsing error or other failure")
-                return "I am sorry, I missed that. Could you repeat?", False
+                return (
+                        "I'm sorry, I'm unable to answer that right now. "
+                        "I'll connect you with our support team.",
+                        True,
+                    )
 
     # If we exit loop with no successful response:
     logger.error("[LLM] All models failed: %s", tried_models)
-    return "I am sorry, I missed that. Could you repeat?", False
+    return (
+        "I'm sorry, I'm unable to answer that right now. "
+        "I'll connect you with our support team.",
+        True,
+    )
