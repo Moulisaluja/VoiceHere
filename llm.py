@@ -33,7 +33,7 @@ GROQ_JSON_RETRY_MAX_TOKENS = int(os.getenv("GROQ_JSON_RETRY_MAX_TOKENS", "180"))
 GROQ_TEXT_FALLBACK_MAX_TOKENS = int(os.getenv("GROQ_TEXT_FALLBACK_MAX_TOKENS", "90"))
 
 GREETING = "Thank you for calling. How can I help you today?"
-FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
+FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false, "end_call": false}'
 
 SYSTEM_PROMPT = """DRUMZZ — E-COMMERCE VOICE SUPPORT AGENT
 
@@ -400,11 +400,12 @@ Remember information already provided during the conversation.
 
 Every response MUST be returned as a raw JSON object.
 
-The JSON object must contain exactly two keys:
+The JSON object must contain exactly three keys:
 
 {
 "reply": "string",
-"escalate": false
+"escalate": false,
+"end_call": false
 }
 
 ### `reply`
@@ -439,6 +440,32 @@ Use:
 
 when the agent can continue handling the request.
 
+### `end_call`
+
+A boolean value.
+
+Set `"end_call": true` only when the caller clearly indicates that they want to finish
+the conversation or terminate the call.
+
+Use the meaning and context of the caller's message, not hardcoded keyword matching.
+
+Examples of messages that may indicate the caller wants to end the call:
+
+* The caller confirms that no further help is needed.
+* The caller says the conversation is complete.
+* The caller gives a natural goodbye.
+* The caller says they are finished after receiving an answer.
+
+Set `"end_call": false` when:
+
+* The caller is asking another question.
+* The caller is waiting for information.
+* The caller is frustrated but still needs help.
+* The caller asks for a human or support representative.
+* The caller's message is ambiguous.
+
+When `"end_call": true`, provide a brief polite closing in `"reply"`.
+
 Never output any additional JSON keys.
 
 ---
@@ -449,7 +476,7 @@ Customer:
 "Where is my order?"
 
 Response:
-{"reply":"Sure, could you share the last four digits of your order number?","escalate":false}
+{"reply":"Sure, could you share the last four digits of your order number?","escalate":false,"end_call":false}
 
 Customer:
 "My order number is A3560."
@@ -467,7 +494,13 @@ Customer:
 "I want to speak to a human."
 
 Response:
-{"reply":"Of course, I'll connect you with our support team.","escalate":true}
+{"reply":"Of course, I'll connect you with our support team.","escalate":true,"end_call":false}
+
+Customer:
+"Thanks, that's all I needed."
+
+Response:
+{"reply":"You're welcome. Have a great day!","escalate":false,"end_call":true}
 
 Customer:
 "Can you tell me something about a product?"
@@ -500,10 +533,9 @@ Never invent information.
 Always return valid JSON with exactly `"reply"` and `"escalate"`."""
 
 STRICT_JSON_RETRY_PROMPT = (
-    'Return ONLY compact valid JSON with exactly this schema: {"reply":"string","escalate":false}. '
-    "No markdown, no extra keys, and keep reply to one short sentence for a voice call."
-)
-
+    'Return ONLY compact valid JSON with exactly this schema: {"reply":"string","escalate":false,"end_call":false}. '
+     "No markdown, no extra keys, and keep reply to one short sentence for a voice call."
+ )
 
 def _caller_is_spelling_letters(text: str) -> bool:
     tokens = text.lower().split()
@@ -556,9 +588,9 @@ def _is_json_generation_failure(err_text: str) -> bool:
     return "json_validate_failed" in lowered or "failed to generate json" in lowered
 
 
-async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool]:
+async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool, bool]:
     if not user_text or not user_text.strip():
-        return "I'm sorry, I didn't hear anything.", False
+        return "I'm sorry, I didn't hear anything.", False, False
 
     detected_order = await asyncio.to_thread(lambda: extract_order_number(user_text))
     is_spelling = _caller_is_spelling_letters(user_text)
@@ -717,17 +749,31 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                     logger.warning("[LLM] Plain-text fallback failed for model %s: %s", model_to_try, fallback_err)
                     history.append(current_history_turn)
                     history.append({"role": "assistant", "content": "I am sorry, I missed that. Could you repeat?"})
-                    return "I am sorry, I missed that. Could you repeat?", False
+                    return "I am sorry, I missed that. Could you repeat?", False, False
 
-            reply = result_json.get("reply", "How else can I help you today?")
+            reply = result_json.get("reply")
             escalate = bool(result_json.get("escalate", False))
+            end_call = bool(result_json.get("end_call", False))
+
+            # Never allow an empty response to reach TTS.
+            # If the model does not know the answer, provide a spoken fallback
+            # and mark the interaction for escalation.
+            if not isinstance(reply, str) or not reply.strip():
+                reply = (
+                    "I don't have that information available right now. "
+                    "I'll connect you with our support team for further help."
+                )
+                escalate = True
+                end_call=False
+
+            reply = reply.strip()
 
             # Update history
             history.append(current_history_turn)
             history.append({"role": "assistant", "content": reply})
 
             logger.info(f"[LLM] Agent (model={model_to_try}): {reply[:80]} | Escalated: {escalate}")
-            return reply, escalate
+            return reply, escalate, end_call
 
         except asyncio.CancelledError:
             logger.info("[LLM] Cancelled while processing model %s", model_to_try)
@@ -760,8 +806,17 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
             else:
                 # For other errors, return a safe spoken reply so the call continues
                 logger.exception("[LLM] Groq/JSON parsing error or other failure")
-                return "I am sorry, I missed that. Could you repeat?", False
+                return (
+                        "I'm sorry, I'm unable to answer that right now. "
+                        "I'll connect you with our support team.",
+                        True,
+                    )
 
     # If we exit loop with no successful response:
     logger.error("[LLM] All models failed: %s", tried_models)
-    return "I am sorry, I missed that. Could you repeat?", False
+    return (
+        "I'm sorry, I'm unable to answer that right now. "
+        "I'll connect you with our support team.",
+        True,
+        False
+    )
