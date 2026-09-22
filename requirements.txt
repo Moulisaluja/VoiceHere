@@ -8,3 +8,4 @@ groq==0.9.0
 pandas==2.2.2
 openpyxl==3.1.2
 sarvamai
+audioop-lts; python_version >= '3.13'

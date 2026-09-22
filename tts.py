@@ -7,6 +7,7 @@ import base64
 import logging
 import httpx
 import os
+import time
 from collections import OrderedDict
 from dotenv import load_dotenv
 
@@ -55,6 +56,8 @@ async def text_to_speech(text: str) -> bytes:
         return _TTS_CACHE[cache_key]
 
     try:
+        start_time = time.perf_counter()
+
         async with httpx.AsyncClient(timeout=15.0) as http_client:
             response = await http_client.post(
                 SARVAM_TTS_URL,
@@ -68,11 +71,16 @@ async def text_to_speech(text: str) -> bytes:
                     "model": "bulbul:v3",
                     "speaker": "ritu",           # Female voice, natural Indian accent
                     "speech_sample_rate": 8000,  # FIX: Pull 8000Hz natively from engine
-                    "pace": 0.85,                # Slightly slower than default for clarity
-                    "temperature": 0.5,          # Stable output, less variation
+                    "pace": 1.0,                # Slightly slower than default for clarity
+                    "temperature": 0.2,          # Stable output, less variation
                     "output_audio_codec": "mulaw" # FIX: Engine sends headerless mulaw directly
                 }
             )
+            elapsed_ms = round(
+                (time.perf_counter() - start_time) * 1000
+            )
+
+            logger.info("[TIMING] Sarvam TTS took %sms", elapsed_ms)
 
             if response.status_code != 200:
                 logger.error(f"[TTS] Sarvam error {response.status_code}: {response.text[:100]}")

@@ -67,7 +67,10 @@ class SarvamSTT:
                     elif event_type == "transcript.final":
                         text = getattr(message, "text", "")
                         if text and text.strip():
-                            logger.info(f"[Sarvam STT] Final Transcript Captured: {text}")
+                            logger.info(
+                                "[TIMING] STT final transcript received: %s",
+                                text,
+                            )
                             await self.on_transcript(text)
                             
                     elif event_type == "error":

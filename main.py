@@ -9,6 +9,7 @@ import json
 import base64
 import logging
 import asyncio
+import time
 from config import get_config_keys, SERVER_URL
 from stt import SarvamSTT
 from tts import text_to_speech
@@ -31,10 +32,10 @@ async def startup_event():
         config_keys = get_config_keys()
         llm_mod = importlib.import_module("llm")
         logger.info(
-            f"LLM_MODEL_NAME={getattr(llm_mod, 'LLM_MODEL_NAME', None)!r}, "
-            f"LLM_FALLBACK_MODEL={getattr(llm_mod, 'LLM_FALLBACK_MODEL', None)!r}, "
-            f"GROQ_key_present={bool(getattr(llm_mod, 'GROQ_API_KEY', None))}"
-        )
+        "LLM_MODEL_NAME=%r, GROQ_key_present=%s",
+        getattr(llm_mod, "LLM_MODEL_NAME", None),
+        bool(getattr(llm_mod, "GROQ_API_KEY", None)),
+    )
     except ValueError as e:
         logger.error(f"✗ Configuration error: {e}")
         raise
@@ -138,46 +139,65 @@ async def media_stream(websocket: WebSocket):
     async def run_response(transcript: str):
         async with processing_lock:
             try:
+                llm_start = time.perf_counter()
+
                 response_text, should_escalate, should_end_call = (
                     await get_llm_response_dynamic(
                         transcript,
                         conversation_history,
                     )
                 )
-    
-                logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
-    
-                conversation_history.append({
-                    "role": "user",
-                    "content": transcript,
-                })
-                conversation_history.append({
-                    "role": "assistant",
-                    "content": response_text,
-                })
-    
+
+                logger.info(
+                    "[TIMING] LLM total time: %sms",
+                    round((time.perf_counter() - llm_start) * 1000),
+                )
+
+                logger.info(
+                    "[LLM] Agent responded: %s...",
+                    response_text[:80],
+                )
+
+                # llm.py already updates conversation_history.
+                # Do not append the same messages here.
+
+                tts_start = time.perf_counter()
+
                 played = await play_response_audio_if_active(
                     websocket,
                     response_text,
                     state,
                 )
-    
+
+                logger.info(
+                    "[TIMING] TTS and audio send took: %sms",
+                    round((time.perf_counter() - tts_start) * 1000),
+                )
+
                 if not played:
                     return
-    
+
+                if should_escalate:
+                    logger.info("[ESCALATE] Human assistance requested, but transfer not configured.")
+
+                    
+
                 if should_end_call:
-                    logger.info(
-                        "[CALL_END] LLM detected that the caller wants to end the call."
-                    )
+                    logger.info("[CALL_END] Caller wants to end the call.")
+
                     await asyncio.sleep(2.5)
                     state["call_active"] = False
                     await websocket.close()
-    
+
             except asyncio.CancelledError:
                 cancel_task(state.get("speaking_timer"))
                 state["is_speaking"] = False
                 logger.info("[BARGE-IN] Response cancelled mid-flight")
                 raise
+
+            except Exception:
+                logger.exception("[RESPONSE] Unexpected response error")
+            
 
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
