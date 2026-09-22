@@ -134,7 +134,7 @@ async def media_stream(websocket: WebSocket):
     conversation_history = []
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
-    state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True}
+    state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True, "last_transcript": None, "last_transcript_time": None}
 
     async def run_response(transcript: str):
         async with processing_lock:
@@ -202,22 +202,53 @@ async def media_stream(websocket: WebSocket):
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
             return
-        
+        transcript = transcript.strip()
+        now = time.monotonic()
+
+        last_transcript = state.get("last_transcript")
+        last_transcript_time = state.get("last_transcript_time")
+
+        if (
+            last_transcript is not None
+            and last_transcript_time is not None
+            and transcript == last_transcript
+            and now - last_transcript_time < 2.0
+        ):
+            logger.info("[SKIP] Duplicate transcript: %s", transcript)
+            return
+
+        state["last_transcript"] = transcript
+        state["last_transcript_time"] = now
+
         await handshake_ready.wait()
 
         if state["is_speaking"]:
-            logger.info(f"[BARGE-IN] Real speech during playback: {transcript[:40]}")
+            logger.info(
+                "[BARGE-IN] Real speech during playback: %s",
+                transcript[:40],
+            )
+
             if stream_id:
-                await websocket.send_json({"event": "clearAudio", "streamId": stream_id})
+                await websocket.send_json({
+                    "event": "clearAudio",
+                    "streamId": stream_id,
+                })
+
             if state.get("speaking_timer"):
                 state["speaking_timer"].cancel()
+
             state["is_speaking"] = False
 
         if processing_lock.locked():
-            logger.info(f"[SKIP] Agent busy, dropping transcript: {transcript[:40]}")
+            logger.info(
+                "[SKIP] Agent busy, dropping transcript: %s",
+                transcript[:40],
+            )
             return
 
-        state["response_task"] = asyncio.create_task(run_response(transcript))
+        state["response_task"] = asyncio.create_task(
+            run_response(transcript)
+        )
 
 
     async def on_speech_started():
