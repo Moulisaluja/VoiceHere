@@ -9,6 +9,7 @@ import json
 import base64
 import logging
 import asyncio
+import time
 from config import get_config_keys, SERVER_URL
 from stt import SarvamSTT
 from tts import text_to_speech
@@ -137,29 +138,52 @@ async def media_stream(websocket: WebSocket):
     async def run_response(transcript: str):
         async with processing_lock:
             try:
-                response_text, should_escalate = await get_llm_response_dynamic(
-                    transcript, conversation_history
+                llm_start = time.perf_counter()
+                response_text, should_escalate, should_end_call = (
+                    await get_llm_response_dynamic(
+                        transcript,
+                        conversation_history,
+                    )
                 )
+                logger.info(
+                    "[TIMING] LLM total time: %sms",
+                    round((time.perf_counter() - llm_start) * 1000),
+                )
+
                 logger.info(f"[LLM] Agent responded: {response_text[:80]}...")
 
-                # THE FIX: actually record the turn
-                conversation_history.append({"role": "user", "content": transcript})
-                conversation_history.append({"role": "assistant", "content": response_text})
+                tts_start = time.perf_counter()
 
                 played = await play_response_audio_if_active(websocket, response_text, state)
+
+                logger.info(
+                "[TIMING] TTS and audio send took: %sms",
+                round((time.perf_counter() - tts_start) * 1000),
+                )
+
                 if not played:
                     return
 
+                if should_end_call:
+                    logger.info(
+                        "[CALL_END] LLM detected that the caller wants to end the call."
+                    )
+                    await asyncio.sleep(2.5)
+                    state["call_active"] = False
+                    await websocket.close()
+                    
                 if should_escalate:
                     logger.info("[ESCALATE] Groq flagged escalation intent.")
-                    await asyncio.sleep(2.5)
-                    await websocket.close()
+                    # ADD LOGIC HERE: e.g., send a message to a human agent, trigger an alert, etc.
 
             except asyncio.CancelledError:
                 cancel_task(state.get("speaking_timer"))
                 state["is_speaking"] = False
                 logger.info("[BARGE-IN] Response cancelled mid-flight")
                 raise
+            except Exception:
+                logger.exception("[RESPONSE] Unexpected response error")
+            
 
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():

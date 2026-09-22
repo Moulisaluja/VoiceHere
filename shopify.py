@@ -17,7 +17,12 @@ logger = logging.getLogger(__name__)
 
 SHOPIFY_API_VERSION = "2024-01"
 BASE_URL = f"https://{SHOPIFY_STORE}/admin/api/{SHOPIFY_API_VERSION}"
-TIMEOUT = httpx.Timeout(10.0)
+TIMEOUT = httpx.Timeout(
+    connect=1.0,
+    read=3.0,
+    write=3.0,
+    pool=1.0,
+)
 
 # ============================================================================
 # TOKEN CACHE — one token reused until expiry, never fetched per-request
