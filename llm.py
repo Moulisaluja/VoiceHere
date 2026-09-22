@@ -19,12 +19,15 @@ logger = logging.getLogger(__name__)
 if not GROQ_API_KEY:
     logger.warning("GROQ_API_KEY is not set; Groq calls will fail until configured.")
 
-groq_client = Groq(api_key=GROQ_API_KEY)
+groq_client = Groq(
+    api_key=GROQ_API_KEY,
+    max_retries=0,
+)
 
 # Make model names configurable via env
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "llama-3.1-8b-instant")
 # Timeouts / limits
-GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "8"))  # seconds
+GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "4"))  # seconds
 GROQ_MAX_LOG_CHARS = 2000
 GROQ_JSON_MAX_TOKENS = int(os.getenv("GROQ_JSON_MAX_TOKENS", "260"))
 
@@ -616,14 +619,21 @@ async def get_llm_response_dynamic(
         )
 
         if not_found:
-            system_context_messages.append({
-                "role": "system",
-                "content": (
-                    f"No order found ending in {detected_order}. "
-                    "Tell the caller you could not find the order and "
-                    "ask them to double-check the last four digits."
-                ),
+            reply = (
+                f"I couldn't find an order ending in {detected_order}. "
+                "Please double-check the last four digits."
+            )
+
+            history.append({
+                "role": "user",
+                "content": user_text,
             })
+            history.append({
+                "role": "assistant",
+                "content": reply,
+            })
+
+            return reply, False, False
         else:
             system_context_messages.append({
                 "role": "system",
