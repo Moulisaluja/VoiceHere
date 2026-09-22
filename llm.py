@@ -23,15 +23,13 @@ groq_client = Groq(api_key=GROQ_API_KEY)
 
 # Make model names configurable via env
 LLM_MODEL_NAME = os.getenv("LLM_MODEL_NAME", "llama-3.1-8b-instant")
-LLM_FALLBACK_MODEL = os.getenv("LLM_FALLBACK_MODEL", "openai/gpt-oss-120b")  # optional fallback
-
 # Timeouts / limits
 GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "8"))  # seconds
 GROQ_MAX_LOG_CHARS = 2000
 GROQ_JSON_MAX_TOKENS = int(os.getenv("GROQ_JSON_MAX_TOKENS", "260"))
 
 GREETING = "Thank you for calling. How can I help you today?"
-FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false}'
+FALLBACK_RESPONSE = '{"reply": "I am sorry, I did not catch that. Could you please repeat?", "escalate": false, "end_call": false}'
 
 SYSTEM_PROMPT = """DRUMZZ — E-COMMERCE VOICE SUPPORT AGENT
 
@@ -438,6 +436,32 @@ Use:
 
 when the agent can continue handling the request.
 
+### `end_call`
+
+A boolean value.
+
+Set `"end_call": true` only when the caller clearly indicates that they want to finish
+the conversation or terminate the call.
+
+Use the meaning and context of the caller's message, not hardcoded keyword matching.
+
+Examples of messages that may indicate the caller wants to end the call:
+
+* The caller confirms that no further help is needed.
+* The caller says the conversation is complete.
+* The caller gives a natural goodbye.
+* The caller says they are finished after receiving an answer.
+
+Set `"end_call": false` when:
+
+* The caller is asking another question.
+* The caller is waiting for information.
+* The caller is frustrated but still needs help.
+* The caller asks for a human or support representative.
+* The caller's message is ambiguous.
+
+When `"end_call": true`, provide a brief polite closing in `"reply"`.
+
 Never output any additional JSON keys.
 
 ---
@@ -448,37 +472,43 @@ Customer:
 "Where is my order?"
 
 Response:
-{"reply":"Sure, could you share the last four digits of your order number?","escalate":false}
+{"reply":"Sure, could you share the last four digits of your order number?","escalate":false,"end_call":false}
 
 Customer:
 "My order number is A3560."
 
 Response:
-{"reply":"I only need the last four digits of your order number, which are numbers only. For example, 3 5 6 0.","escalate":false}
+{"reply":"I only need the last four digits of your order number, which are numbers only. For example, 3 5 6 0.","escalate":false,"end_call":false}
 
 Customer:
 "My order ends in 3560."
 
 Response when real-time order context is available:
-{"reply":"Your order is currently being processed. Is there anything else I can help you with?","escalate":false}
+{"reply":"Your order is currently being processed. Is there anything else I can help you with?","escalate":false,"end_call":false}
 
 Customer:
 "I want to speak to a human."
 
 Response:
-{"reply":"Of course, I'll connect you with our support team.","escalate":true}
+{"reply":"Of course, I'll connect you with our support team.","escalate":true,"end_call":false}
+
+Customer:
+"Thanks, that's all I needed."
+
+Response:
+{"reply":"You're welcome. Have a great day!","escalate":false,"end_call":true}
 
 Customer:
 "Can you tell me something about a product?"
 
 Response:
-{"reply":"Absolutely. Which Drumzz product would you like to know about?","escalate":false}
+{"reply":"Absolutely. Which Drumzz product would you like to know about?","escalate":false,"end_call":false}
 
 Customer:
 "I need help with something you can't handle."
 
 Response:
-{"reply":"Sure, I'll connect you with our support team for further assistance.","escalate":true}
+{"reply":"Sure, I'll connect you with our support team for further assistance.","escalate":true,"end_call":false}
 
 ---
 
@@ -496,7 +526,8 @@ Be accurate.
 
 Never invent information.
 
-Always return valid JSON with exactly `"reply"`,`"escalate"`, and `"end_call"`."""
+Always return valid JSON with exactly `"reply"`,`"escalate"` and `"end_call"`."""
+
 
 def _caller_is_spelling_letters(text: str) -> bool:
     tokens = text.lower().split()
@@ -544,22 +575,39 @@ def _parse_response_json(content_text: str) -> Optional[dict]:
     return None
 
 
-def _is_json_generation_failure(err_text: str) -> bool:
-    lowered = err_text.lower()
-    return "json_validate_failed" in lowered or "failed to generate json" in lowered
-
-async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, bool, bool]:
+async def get_llm_response_dynamic(
+    user_text: str,
+    history: list,
+) -> Tuple[str, bool, bool]:
     if not user_text or not user_text.strip():
         return "I'm sorry, I didn't hear anything.", False, False
 
-    detected_order = await asyncio.to_thread(lambda: extract_order_number(user_text))
+    detected_order = await asyncio.to_thread(
+        lambda: extract_order_number(user_text)
+    )
+
     is_spelling = _caller_is_spelling_letters(user_text)
-    system_context_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    system_context_messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT,
+        }
+    ]
 
     if detected_order:
-        logger.info(f"[LLM] 4-digit order suffix detected: {detected_order}")
+        logger.info(
+            "[LLM] 4-digit order suffix detected: %s",
+            detected_order,
+        )
+
         live_status = await get_order_by_name(detected_order)
-        logger.info(f"[Shopify] Lookup for suffix {detected_order}: {live_status[:60]}")
+
+        logger.info(
+            "[Shopify] Lookup for suffix %s: %s",
+            detected_order,
+            live_status[:60],
+        )
 
         not_found = (
             "could not find" in live_status.lower()
@@ -572,45 +620,63 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
                 "role": "system",
                 "content": (
                     f"No order found ending in {detected_order}. "
-                    f"Tell the caller you could not find an order ending in {detected_order} and ask them to double-check. "
-                    "Remind them it should be 4 numbers only, like 3 5 6 0."
-                )
+                    "Tell the caller you could not find the order and "
+                    "ask them to double-check the last four digits."
+                ),
             })
         else:
             system_context_messages.append({
                 "role": "system",
-                "content": f"REAL-TIME DATABASE CONTEXT: {live_status}. Relay this true tracking data. Do not invent dates."
+                "content": (
+                    f"REAL-TIME DATABASE CONTEXT: {live_status}. "
+                    "Relay this information accurately. "
+                    "Do not invent dates or other details."
+                ),
             })
 
     elif is_spelling:
         system_context_messages.append({
             "role": "system",
             "content": (
-                "The caller is spelling individual letters. Stop them politely and say exactly: "
-                "I only need the last 4 digits of your order number, which are numbers only. For example, 3 5 6 0."
-            )
+                "The caller is spelling letters. Say exactly: "
+                "I only need the last 4 digits of your order number, "
+                "which are numbers only. For example, 3 5 6 0."
+            ),
         })
 
-    else:
-        if any(word in user_text.lower() for word in ["order", "number", "id", "track"]):
-            system_context_messages.append({
-                "role": "system",
-                "content": "The caller is asking about an order. Ask them: Could you please share the last 4 digits of your order number?"
-            })
+    elif any(
+        word in user_text.lower()
+        for word in ["order", "number", "id", "track"]
+    ):
+        system_context_messages.append({
+            "role": "system",
+            "content": (
+                "The caller is asking about an order. Ask them for "
+                "the last 4 digits of their order number."
+            ),
+        })
 
-    current_history_turn = {"role": "user", "content": user_text}
+    current_history_turn = {
+        "role": "user",
+        "content": user_text,
+    }
+
+    # Keep only the last three user/assistant exchanges.
     recent_history = history[-6:]
-    full_messages_payload = system_context_messages + recent_history + [current_history_turn]
 
-    # Make one JSON request only. No retries or fallback requests.
-    model_to_try = LLM_MODEL_NAME
+    full_messages_payload = (
+        system_context_messages
+        + recent_history
+        + [current_history_turn]
+    )
 
+    # One Groq request only. No JSON retry or plain-text fallback request.
     try:
-        start = asyncio.get_running_loop().time()
+        start_time = asyncio.get_running_loop().time()
 
         response = await asyncio.wait_for(
             _call_groq_create(
-                model_to_try,
+                LLM_MODEL_NAME,
                 full_messages_payload,
                 max_tokens=GROQ_JSON_MAX_TOKENS,
                 temperature=0.2,
@@ -619,28 +685,72 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
             timeout=GROQ_REQUEST_TIMEOUT,
         )
 
-        elapsed_ms = round((asyncio.get_running_loop().time() - start) * 1000)
-        logger.info("[TIMING] Groq model=%s took %sms", model_to_try, elapsed_ms)
+        elapsed_ms = round(
+            (asyncio.get_running_loop().time() - start_time) * 1000
+        )
 
-        raw_content = getattr(response.choices[0].message, "content", "")
-        result_json = _parse_response_json(raw_content.strip())
+        logger.info(
+            "[TIMING] Groq model=%s took %sms",
+            LLM_MODEL_NAME,
+            elapsed_ms,
+        )
 
+        raw_content = getattr(
+            response.choices[0].message,
+            "content",
+            "",
+        )
+
+        result_json = _parse_response_json(
+            (raw_content or "").strip()
+        )
+
+        # Do not make another Groq request if JSON is invalid.
         if not isinstance(result_json, dict):
-            logger.warning("[LLM] Invalid JSON received; skipping retry")
-            return "Sorry, I missed that. Could you repeat?", False, False
+            logger.warning(
+                "[LLM] Invalid JSON received; skipping retry"
+            )
 
-        reply = result_json.get("reply", "How else can I help you today?")
+            reply = "Sorry, I missed that. Could you repeat?"
+            history.append(current_history_turn)
+            history.append({
+                "role": "assistant",
+                "content": reply,
+            })
+
+            return reply, False, False
+
+        reply = result_json.get(
+            "reply",
+            "How else can I help you today?",
+        )
+
         if not isinstance(reply, str) or not reply.strip():
             reply = "Sorry, I missed that. Could you repeat?"
 
         reply = reply.strip()
-        escalate = bool(result_json.get("escalate", False))
-        end_call = bool(result_json.get("end_call", False))
+
+        escalate = bool(
+            result_json.get("escalate", False)
+        )
+
+        end_call = bool(
+            result_json.get("end_call", False)
+        )
 
         history.append(current_history_turn)
-        history.append({"role": "assistant", "content": reply})
+        history.append({
+            "role": "assistant",
+            "content": reply,
+        })
 
-        logger.info("[LLM] Agent response: %s | Escalated: %s", reply[:80], escalate)
+        logger.info(
+            "[LLM] Agent response: %s | Escalated: %s | End call: %s",
+            reply[:80],
+            escalate,
+            end_call,
+        )
+
         return reply, escalate, end_call
 
     except asyncio.CancelledError:
@@ -649,8 +759,29 @@ async def get_llm_response_dynamic(user_text: str, history: list) -> Tuple[str, 
 
     except asyncio.TimeoutError:
         logger.error("[LLM] Groq request timed out")
-        return "Sorry, I am taking too long to respond. Could you repeat?", False, False
+
+        reply = (
+            "Sorry, I am taking too long to respond. "
+            "Could you repeat?"
+        )
+
+        history.append(current_history_turn)
+        history.append({
+            "role": "assistant",
+            "content": reply,
+        })
+
+        return reply, False, False
 
     except Exception as e:
         logger.exception("[LLM] Groq request failed: %s", e)
-        return "Sorry, I cannot answer that right now.", True, False
+
+        reply = "Sorry, I cannot answer that right now."
+
+        history.append(current_history_turn)
+        history.append({
+            "role": "assistant",
+            "content": reply,
+        })
+
+        return reply, True, False
