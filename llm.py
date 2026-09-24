@@ -577,7 +577,48 @@ def _parse_response_json(content_text: str) -> Optional[dict]:
             return None
     return None
 
+async def _call_groq_with_retry(
+    model: str,
+    messages,
+    *,
+    max_tokens: int,
+    temperature: float,
+    response_format: Optional[dict] = None,
+    max_attempts: int = 2,
+):
+    for attempt in range(max_attempts):
+        try:
+            return await asyncio.wait_for(
+                _call_groq_create(
+                    model,
+                    messages,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
+                    response_format=response_format,
+                ),
+                timeout=GROQ_REQUEST_TIMEOUT,
+            )
 
+        except Exception as e:
+            error_text = str(e).lower()
+
+            is_rate_limit = (
+                "429" in error_text
+                or "rate_limit_exceeded" in error_text
+                or "rate limit" in error_text
+            )
+
+            if not is_rate_limit or attempt >= max_attempts - 1:
+                raise
+
+            delay = 2 ** attempt
+
+            logger.warning(
+                "[LLM] Rate limited. Retrying in %s seconds...",
+                delay,
+            )
+
+            await asyncio.sleep(delay)
 async def get_llm_response_dynamic(
     user_text: str,
     history: list,
