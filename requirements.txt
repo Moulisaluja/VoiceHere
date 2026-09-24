@@ -4,7 +4,7 @@ websockets==12.0
 httpx==0.27.0
 python-dotenv==1.0.1
 plivo==4.53.0
-groq==0.9.0
+groq>=0.31.0
 pandas==2.2.2
 openpyxl==3.1.2
 sarvamai
