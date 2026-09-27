@@ -137,7 +137,7 @@ async def media_stream(websocket: WebSocket):
     conversation_history = []
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
-    state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True, "last_transcript": None, "last_transcript_time": None}
+    state = {"assistant_active": False, "is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True, "last_transcript": None, "last_transcript_time": None}
     async def interrupt_assistant():
         response_task = state.get("response_task")
         speaking_timer = state.get("speaking_timer")
