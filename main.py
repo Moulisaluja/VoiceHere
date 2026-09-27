@@ -100,7 +100,10 @@ async def send_audio_to_caller(websocket: WebSocket, audio_bytes: bytes):
 
 
 async def play_response_audio_if_active(websocket: WebSocket, response_text: str, state: dict) -> bool:
-    if not state.get("call_active"):
+    if (
+        not state.get("call_active")
+        or not state.get("assistant_active", True)
+    ):
         logger.info("[LLM] Call inactive, skipping TTS playback")
         return False
 
@@ -135,7 +138,60 @@ async def media_stream(websocket: WebSocket):
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
     state = {"is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True, "last_transcript": None, "last_transcript_time": None}
+    async def interrupt_assistant():
+        response_task = state.get("response_task")
+        speaking_timer = state.get("speaking_timer")
 
+        state["assistant_active"] = False
+        state["is_speaking"] = False
+
+        if speaking_timer and not speaking_timer.done():
+            speaking_timer.cancel()
+
+        state["speaking_timer"] = None
+
+        if stream_id:
+            try:
+                await websocket.send_json({
+                    "event": "clearAudio",
+                    "streamId": stream_id,
+                })
+                logger.info("[BARGE-IN] Cleared assistant audio")
+            except Exception:
+                logger.exception("[BARGE-IN] Failed to clear audio")
+
+        if (
+            response_task
+            and response_task is not asyncio.current_task()
+            and not response_task.done()
+        ):
+            logger.info("[BARGE-IN] Cancelling assistant response")
+            response_task.cancel()
+
+            try:
+                await response_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.exception(
+                    "[BARGE-IN] Error while cancelling response"
+                )
+
+        if state.get("response_task") is response_task:
+            state["response_task"] = None
+    async def on_speech_started():
+        """
+        Called by STT when the caller starts speaking.
+        """
+        logger.info("[VAD] Caller started speaking")
+    
+        # Interrupt only if the assistant is currently responding or speaking
+        if (
+            state.get("is_speaking")
+            or state.get("response_task")
+        ):
+            await interrupt_assistant()
+    
     async def run_response(transcript: str):
         async with processing_lock:
             try:
@@ -162,7 +218,7 @@ async def media_stream(websocket: WebSocket):
                 # Do not append the same messages here.
 
                 tts_start = time.perf_counter()
-
+                state["assistant_active"] = True
                 played = await play_response_audio_if_active(
                     websocket,
                     response_text,
@@ -197,11 +253,17 @@ async def media_stream(websocket: WebSocket):
 
             except Exception:
                 logger.exception("[RESPONSE] Unexpected response error")
-            
 
+            finally:
+                state["is_speaking"] = False
+
+                if state.get("response_task") is asyncio.current_task():
+                    state["response_task"] = None
+            
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
             return
+
         transcript = transcript.strip()
         now = time.monotonic()
 
@@ -222,40 +284,26 @@ async def media_stream(websocket: WebSocket):
 
         await handshake_ready.wait()
 
-        if state["is_speaking"]:
-            logger.info(
-                "[BARGE-IN] Real speech during playback: %s",
-                transcript[:40],
+        # Interrupt both during LLM generation and during audio playback.
+        if (
+            state.get("is_speaking")
+            or (
+                state.get("response_task")
+                and not state["response_task"].done()
             )
-
-            if stream_id:
-                await websocket.send_json({
-                    "event": "clearAudio",
-                    "streamId": stream_id,
-                })
-
-            if state.get("speaking_timer"):
-                state["speaking_timer"].cancel()
-
-            state["is_speaking"] = False
-
-        if processing_lock.locked():
+        ):
             logger.info(
-                "[SKIP] Agent busy, dropping transcript: %s",
-                transcript[:40],
+                "[BARGE-IN] Caller interrupted assistant: %s",
+                transcript[:80],
             )
-            return
+            await interrupt_assistant()
 
+        # Do not check processing_lock here.
+        # The previous response has already been cancelled.
         state["response_task"] = asyncio.create_task(
             run_response(transcript)
         )
-
-
-    async def on_speech_started():
-        # informational only now — can't distinguish noise from real speech on its own
-        logger.debug("[VAD] SpeechStarted detected")
-        cancel_task(state.get("response_task"))
-        state["is_speaking"] = False
+        
 
     stt = SarvamSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
@@ -313,3 +361,4 @@ async def media_stream(websocket: WebSocket):
     finally:
         state["call_active"] = False
         await stt.disconnect()
+
