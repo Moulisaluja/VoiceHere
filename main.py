@@ -137,62 +137,82 @@ async def media_stream(websocket: WebSocket):
     conversation_history = []
     handshake_ready = asyncio.Event()
     processing_lock = asyncio.Lock()
-    state = {"assistant_active": False, "is_speaking": False, "response_task": None, "speaking_timer": None, "call_active": True, "last_transcript": None, "last_transcript_time": None}
-    async def interrupt_assistant():
-        response_task = state.get("response_task")
-        speaking_timer = state.get("speaking_timer")
+    state = {
+        "is_speaking": False,
+        "assistant_active": False,
+        "response_task": None,
+        "speaking_timer": None,
+        "call_active": True,
+        "last_transcript": None,
+        "last_transcript_time": None,
+    }
+    def interrupt_assistant():
+        """
+        Fast, non-blocking interruption.
 
+        Do not await the old response task here. Cancelling and waiting
+        increases latency before the caller's next response starts.
+        """
         state["assistant_active"] = False
         state["is_speaking"] = False
 
+        speaking_timer = state.get("speaking_timer")
         if speaking_timer and not speaking_timer.done():
             speaking_timer.cancel()
 
         state["speaking_timer"] = None
 
-        if stream_id:
-            try:
-                await websocket.send_json({
-                    "event": "clearAudio",
-                    "streamId": stream_id,
-                })
-                logger.info("[BARGE-IN] Cleared assistant audio")
-            except Exception:
-                logger.exception("[BARGE-IN] Failed to clear audio")
+        response_task = state.get("response_task")
 
         if (
             response_task
-            and response_task is not asyncio.current_task()
             and not response_task.done()
+            and response_task is not asyncio.current_task()
         ):
-            logger.info("[BARGE-IN] Cancelling assistant response")
+            logger.info("[BARGE-IN] Cancelling response immediately")
             response_task.cancel()
 
-            try:
-                await response_task
-            except asyncio.CancelledError:
-                pass
-            except Exception:
-                logger.exception(
-                    "[BARGE-IN] Error while cancelling response"
-                )
+        # Clear the reference immediately so the next transcript
+        # can start a new response without waiting.
+        state["response_task"] = None
 
-        if state.get("response_task") is response_task:
-            state["response_task"] = None
+        # Do not wait for Plivo either.
+        if stream_id:
+            asyncio.create_task(
+                clear_plivo_audio()
+            )
+
+
+    async def clear_plivo_audio():
+        try:
+            await websocket.send_json({
+                "event": "clearAudio",
+                "streamId": stream_id,
+            })
+            logger.info("[BARGE-IN] Plivo audio clear sent")
+        except Exception:
+            logger.exception("[BARGE-IN] Failed to clear Plivo audio")
+
+
     async def on_speech_started():
         """
-        Called by STT when the caller starts speaking.
+        Called immediately when Sarvam detects caller speech.
         """
         logger.info("[VAD] Caller started speaking")
-    
-        # Interrupt only if the assistant is currently responding or speaking
+
+        response_task = state.get("response_task")
+
         if (
             state.get("is_speaking")
-            or state.get("response_task")
+            or (
+                response_task
+                and not response_task.done()
+            )
         ):
-            await interrupt_assistant()
+            interrupt_assistant()
     
     async def run_response(transcript: str):
+        state["assistant_active"] = True
         async with processing_lock:
             try:
                 llm_start = time.perf_counter()
@@ -246,18 +266,24 @@ async def media_stream(websocket: WebSocket):
                     await websocket.close()
 
             except asyncio.CancelledError:
-                cancel_task(state.get("speaking_timer"))
+                state["assistant_active"] = False
                 state["is_speaking"] = False
-                logger.info("[BARGE-IN] Response cancelled mid-flight")
+    
+                speaking_timer = state.get("speaking_timer")
+                if speaking_timer and not speaking_timer.done():
+                    speaking_timer.cancel()
+    
+                logger.info("[BARGE-IN] Response cancelled")
                 raise
 
             except Exception:
                 logger.exception("[RESPONSE] Unexpected response error")
 
             finally:
-                state["is_speaking"] = False
-
-                if state.get("response_task") is asyncio.current_task():
+                state["assistant_active"] = False
+    
+                current_task = asyncio.current_task()
+                if state.get("response_task") is current_task:
                     state["response_task"] = None
             
     async def on_transcript(transcript: str):
@@ -271,9 +297,8 @@ async def media_stream(websocket: WebSocket):
         last_transcript_time = state.get("last_transcript_time")
 
         if (
-            last_transcript is not None
+            last_transcript == transcript
             and last_transcript_time is not None
-            and transcript == last_transcript
             and now - last_transcript_time < 2.0
         ):
             logger.info("[SKIP] Duplicate transcript: %s", transcript)
@@ -284,27 +309,25 @@ async def media_stream(websocket: WebSocket):
 
         await handshake_ready.wait()
 
-        # Interrupt both during LLM generation and during audio playback.
+        # The partial transcript normally already interrupts the assistant.
+        # This is a backup in case only the final transcript is received.
+        response_task = state.get("response_task")
+
         if (
             state.get("is_speaking")
             or (
-                state.get("response_task")
-                and not state["response_task"].done()
+                response_task
+                and not response_task.done()
             )
         ):
-            logger.info(
-                "[BARGE-IN] Caller interrupted assistant: %s",
-                transcript[:80],
-            )
-            await interrupt_assistant()
+            logger.info("[BARGE-IN] Final transcript interrupted assistant")
+            interrupt_assistant()
 
-        # Do not check processing_lock here.
-        # The previous response has already been cancelled.
+        # Start the new response immediately.
         state["response_task"] = asyncio.create_task(
             run_response(transcript)
         )
         
-
     stt = SarvamSTT(on_transcript=on_transcript, on_speech_started=on_speech_started)
 
     try:
