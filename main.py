@@ -139,7 +139,9 @@ async def media_stream(websocket: WebSocket):
     processing_lock = asyncio.Lock()
     state = {
         "is_speaking": False,
+        "response_id": 0,
         "assistant_active": False,
+        "caller_speaking": False,
         "response_task": None,
         "speaking_timer": None,
         "call_active": True,
@@ -147,40 +149,25 @@ async def media_stream(websocket: WebSocket):
         "last_transcript_time": None,
     }
     def interrupt_assistant():
-        """
-        Fast, non-blocking interruption.
-
-        Do not await the old response task here. Cancelling and waiting
-        increases latency before the caller's next response starts.
-        """
         state["assistant_active"] = False
         state["is_speaking"] = False
+        state["response_id"] += 1
 
+        response_task = state.get("response_task")
         speaking_timer = state.get("speaking_timer")
+
         if speaking_timer and not speaking_timer.done():
             speaking_timer.cancel()
 
         state["speaking_timer"] = None
 
-        response_task = state.get("response_task")
-
-        if (
-            response_task
-            and not response_task.done()
-            and response_task is not asyncio.current_task()
-        ):
-            logger.info("[BARGE-IN] Cancelling response immediately")
+        if response_task and not response_task.done():
             response_task.cancel()
 
-        # Clear the reference immediately so the next transcript
-        # can start a new response without waiting.
         state["response_task"] = None
 
-        # Do not wait for Plivo either.
         if stream_id:
-            asyncio.create_task(
-                clear_plivo_audio()
-            )
+            asyncio.create_task(clear_plivo_audio())
 
 
     async def clear_plivo_audio():
@@ -196,8 +183,14 @@ async def media_stream(websocket: WebSocket):
 
     async def on_speech_started():
         """
-        Called immediately when Sarvam detects caller speech.
+        Sarvam may emit many partial-transcript events for one utterance.
+        Interrupt only once until the final transcript arrives.
         """
+        if state.get("caller_speaking"):
+            return
+
+        state["caller_speaking"] = True
+
         logger.info("[VAD] Caller started speaking")
 
         response_task = state.get("response_task")
@@ -212,7 +205,22 @@ async def media_stream(websocket: WebSocket):
             interrupt_assistant()
     
     async def run_response(transcript: str):
+        response_id = state["response_id"]
         state["assistant_active"] = True
+
+        try:
+            response_text, should_escalate, should_end_call = (
+                await get_llm_response_dynamic(
+                    transcript,
+                    conversation_history,
+                )
+            )
+
+            # Do not play a response created before interruption.
+            if response_id != state["response_id"]:
+                logger.info("[BARGE-IN] Ignoring stale LLM response")
+                return
+                
         async with processing_lock:
             try:
                 llm_start = time.perf_counter()
@@ -291,6 +299,7 @@ async def media_stream(websocket: WebSocket):
             return
 
         transcript = transcript.strip()
+        state["caller_speaking"] = False
         now = time.monotonic()
 
         last_transcript = state.get("last_transcript")
