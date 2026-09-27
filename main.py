@@ -204,24 +204,12 @@ async def media_stream(websocket: WebSocket):
         ):
             interrupt_assistant()
     
-    async def run_response(transcript: str):
-        response_id = state["response_id"]
-        state["assistant_active"] = True
-
-        try:
-            response_text, should_escalate, should_end_call = (
-                await get_llm_response_dynamic(
-                    transcript,
-                    conversation_history,
-                )
-            )
-
-            # Do not play a response created before interruption.
-            if response_id != state["response_id"]:
-                logger.info("[BARGE-IN] Ignoring stale LLM response")
-                return
-                
+        async def run_response(transcript: str):
         async with processing_lock:
+            # Capture the ID belonging to this response.
+            response_id = state["response_id"]
+            state["assistant_active"] = True
+
             try:
                 llm_start = time.perf_counter()
 
@@ -237,16 +225,23 @@ async def media_stream(websocket: WebSocket):
                     round((time.perf_counter() - llm_start) * 1000),
                 )
 
+                # The caller interrupted while the LLM was responding.
+                # Do not send the old response to TTS.
+                if (
+                    response_id != state["response_id"]
+                    or not state["call_active"]
+                    or not state["assistant_active"]
+                ):
+                    logger.info("[BARGE-IN] Ignoring stale LLM response")
+                    return
+
                 logger.info(
                     "[LLM] Agent responded: %s...",
                     response_text[:80],
                 )
 
-                # llm.py already updates conversation_history.
-                # Do not append the same messages here.
-
                 tts_start = time.perf_counter()
-                state["assistant_active"] = True
+
                 played = await play_response_audio_if_active(
                     websocket,
                     response_text,
@@ -258,29 +253,30 @@ async def media_stream(websocket: WebSocket):
                     round((time.perf_counter() - tts_start) * 1000),
                 )
 
-                if not played:
+                # Check again because interruption can happen during TTS.
+                if (
+                    not played
+                    or response_id != state["response_id"]
+                    or not state["assistant_active"]
+                ):
+                    logger.info("[BARGE-IN] TTS response became stale")
                     return
 
                 if should_escalate:
-                    logger.info("[ESCALATE] Human assistance requested, but transfer not configured.")
-
-                    
+                    logger.info(
+                        "[ESCALATE] Human assistance requested, "
+                        "but transfer is not configured."
+                    )
 
                 if should_end_call:
                     logger.info("[CALL_END] Caller wants to end the call.")
-
                     await asyncio.sleep(2.5)
-                    state["call_active"] = False
-                    await websocket.close()
+
+                    if response_id == state["response_id"]:
+                        state["call_active"] = False
+                        await websocket.close()
 
             except asyncio.CancelledError:
-                state["assistant_active"] = False
-                state["is_speaking"] = False
-    
-                speaking_timer = state.get("speaking_timer")
-                if speaking_timer and not speaking_timer.done():
-                    speaking_timer.cancel()
-    
                 logger.info("[BARGE-IN] Response cancelled")
                 raise
 
@@ -289,7 +285,7 @@ async def media_stream(websocket: WebSocket):
 
             finally:
                 state["assistant_active"] = False
-    
+
                 current_task = asyncio.current_task()
                 if state.get("response_task") is current_task:
                     state["response_task"] = None
