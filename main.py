@@ -10,6 +10,7 @@ import base64
 import logging
 import asyncio
 import time
+import os
 from config import get_config_keys, SERVER_URL
 from stt import SarvamSTT
 from tts import text_to_speech
@@ -267,7 +268,49 @@ async def media_stream(websocket: WebSocket):
                     return
 
                 if should_escalate:
-                    logger.info("[ESCALATE] Human assistance requested, but transfer not configured.")
+                    logger.info("[ESCALATE] Human assistance requested")
+
+                    state["assistant_active"] = False
+                    state["call_active"] = False
+
+                    transfer_number = os.getenv("ESCALATE_TO_NUMBER")
+
+                    if transfer_number:
+                        logger.info(
+                            "[ESCALATE] Transferring to %s",
+                            transfer_number,
+                        )
+
+                        xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
+                <Response>
+                    <Speak>Please wait while we connect you with our support team.</Speak>
+                    <Transfer>{transfer_number}</Transfer>
+                </Response>"""
+
+                        try:
+                            await websocket.send_text(xml_response)
+                            logger.info(
+                                "[ESCALATE_SENT] Transfer XML sent for %s",
+                                transfer_number,
+                            )
+                        except Exception as e:
+                            logger.exception(
+                                "[ESCALATE] Failed to send transfer XML: %s",
+                                e,
+                            )
+                    else:
+                        logger.warning(
+                            "[ESCALATE] ESCALATE_TO_NUMBER not configured"
+                        )
+
+                    await asyncio.sleep(0.5)
+
+                    try:
+                        await websocket.close()
+                    except Exception:
+                        pass
+
+                    return
 
                     
 
