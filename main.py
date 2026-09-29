@@ -273,7 +273,7 @@ async def media_stream(websocket: WebSocket):
                     state["assistant_active"] = False
                     state["call_active"] = False
 
-                    transfer_number = os.getenv("ESCALATE_TO_NUMBER")
+                    transfer_number = os.getenv("ESCALATE_PHONE")
 
                     if transfer_number:
                         logger.info(
@@ -300,7 +300,7 @@ async def media_stream(websocket: WebSocket):
                             )
                     else:
                         logger.warning(
-                            "[ESCALATE] ESCALATE_TO_NUMBER not configured"
+                            "[ESCALATE] ESCALATE_PHONE not configured"
                         )
 
                     await asyncio.sleep(0.5)
