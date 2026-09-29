@@ -285,7 +285,27 @@ async def get_llm_response_dynamic(
                 "which are numbers only. For example, 3 5 6 0."
             ),
         })
+    escalation_keywords = [
+    "human", "agent", "support",
+    "representative", "manager",
+    "supervisor", "talk to",
+    "speak to", "escalate", "help me",
+    "customer service", "customer care","head","lead"
+    ]
+    if any(
+    word in user_text.lower()
+    for word in escalation_keywords
+    ):
+        reply = "Of course. Let me connect you with our support team."
 
+        history.append(current_history_turn)
+        history.append({
+            "role": "assistant",
+            "content": reply,
+        })
+
+        logger.info("[ESCALATE] Direct escalation keyword detected")
+        return reply, True, False
     elif any(
         word in user_text.lower()
         for word in ["order", "number", "id", "track"]
