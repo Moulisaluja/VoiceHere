@@ -147,6 +147,8 @@ async def media_stream(websocket: WebSocket):
         "last_transcript": None,
         "last_transcript_time": None,
     }
+    VAD_START_DEBOUNCE_SECONDS = 0.75
+    last_speech_started_at = 0.0
     def interrupt_assistant():
         """
         Fast, non-blocking interruption.
@@ -194,15 +196,26 @@ async def media_stream(websocket: WebSocket):
         except Exception:
             logger.exception("[BARGE-IN] Failed to clear Plivo audio")
 
-
     async def on_speech_started():
         """
-        Called immediately when Sarvam detects caller speech.
+        Called when Sarvam detects caller speech.
+    
+        Sarvam may invoke this callback repeatedly during one continuous
+        speech segment, so debounce duplicate callbacks.
         """
+        nonlocal last_speech_started_at
+    
+        now = time.monotonic()
+    
+        if now - last_speech_started_at < VAD_START_DEBOUNCE_SECONDS:
+            return
+    
+        last_speech_started_at = now
+    
         logger.info("[VAD] Caller started speaking")
-
+    
         response_task = state.get("response_task")
-
+    
         if (
             state.get("is_speaking")
             or (
