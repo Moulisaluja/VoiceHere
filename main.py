@@ -266,7 +266,6 @@ async def media_stream(websocket: WebSocket):
                 if should_escalate:
                     logger.info("[ESCALATE] Human assistance requested")
 
-                    # Stop assistant from producing new replies but keep the call active until transfer starts
                     state["assistant_active"] = False
 
                     transfer_number = os.getenv("ESCALATE_PHONE", "").strip()
@@ -274,9 +273,11 @@ async def media_stream(websocket: WebSocket):
 
                     if not transfer_number:
                         logger.warning("[ESCALATE] ESCALATE_PHONE not configured or invalid")
-                        # Tell the caller we cannot transfer and do not drop the call immediately
-                        fallback = "Sorry, transfer is not configured right now. Our support team will contact you."
-                        await play_response_audio_if_active(websocket, fallback, state)
+                        await play_response_audio_if_active(
+                            websocket,
+                            "Sorry, transfer is not configured right now. Our support team will contact you.",
+                            state,
+                        )
                         return
 
                     logger.info("[ESCALATE] Transferring to %s", transfer_number)
@@ -284,29 +285,31 @@ async def media_stream(websocket: WebSocket):
                     xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Speak>Please wait while we connect you with our support team.</Speak>
-    <Transfer>{transfer_number}</Transfer>
+    <Dial>
+        <Number>{transfer_number}</Number>
+    </Dial>
 </Response>"""
 
+                    # Log exact XML sent to Plivo for debugging
+                    logger.info("[OUTGOING_XML] %s", xml_response)
+
                     try:
-                        # send_text sends the raw control XML to Plivo
                         await websocket.send_text(xml_response)
-                        logger.info("[ESCALATE_SENT] Transfer XML sent for %s", transfer_number)
+                        logger.info("[ESCALATE_SENT] Dial XML sent for %s", transfer_number)
                     except Exception as e:
-                        logger.exception("[ESCALATE] Failed to send Transfer XML: %s", e)
-                        await play_response_audio_if_active(websocket, "Unable to connect you right now. Please try again later.", state)
+                        logger.exception("[ESCALATE] Failed to send Dial XML: %s", e)
+                        await play_response_audio_if_active(
+                            websocket,
+                            "Unable to connect you right now. Please try again later.",
+                            state,
+                        )
                         return
 
-                    # Give Plivo time to process the Transfer and play the Speak (tune between 3-6s if needed)
-                    await asyncio.sleep(4.0)
+                    # Give Plivo time to process Speak + Dial and start outbound call (tune 4-6s)
+                    await asyncio.sleep(6.0)
 
-                    # Close the websocket cleanly (Plivo should now be handling the transfer)
-                    try:
-                        await websocket.close()
-                        logger.info("[ESCALATE] WebSocket closed after transfer")
-                    except Exception:
-                        logger.exception("[ESCALATE] Error closing websocket after transfer")
+                    # Do NOT force-close the websocket; let Plivo close it when it takes over.
                     state["call_active"] = False
-                    return
                     return                
                     
 
