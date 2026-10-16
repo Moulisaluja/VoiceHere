@@ -25,7 +25,7 @@ app = FastAPI(title="VoiceHere", version="0.1.0")
 from plivo import RestClient
 PLIVO_AUTH_ID = os.getenv("PLIVO_AUTH_ID")
 PLIVO_AUTH_TOKEN = os.getenv("PLIVO_AUTH_TOKEN")
-PLIVO_TRANSFER_ENDPOINT = os.getenv("PUBLIC_URL", "").rstrip("/") + "/plivo/transfer_xml"
+PLIVO_TRANSFER_ENDPOINT = (os.getenv("PUBLIC_URL") or SERVER_URL).rstrip("/") + "/plivo/transfer_xml"
 plivo_client = RestClient(PLIVO_AUTH_ID, PLIVO_AUTH_TOKEN)
 
 # Transfer XML endpoint (Plivo will call this during REST transfer)
@@ -46,9 +46,14 @@ def cancel_task(task: asyncio.Task | None):
     if task and not task.done():
         task.cancel()
 
+GREETING_AUDIO_CACHE: bytes | None = None
 @app.on_event("startup")
 async def startup_event():
+
+    global GREETING_AUDIO_CACHE
     try:
+        GREETING_AUDIO_CACHE = await text_to_speech(GREETING)
+        logger.info("[STARTUP] Cached greeting audio (%d bytes)", len(GREETING_AUDIO_CACHE))
         config_keys = get_config_keys()
         llm_mod = importlib.import_module("llm")
         logger.info(
@@ -57,6 +62,7 @@ async def startup_event():
         bool(getattr(llm_mod, "GROQ_API_KEY", None)),
     )
     except ValueError as e:
+        logger.exception("[STARTUP] Failed to pre-generate greeting TTS")
         logger.error(f"✗ Configuration error: {e}")
         raise
 
@@ -306,12 +312,12 @@ async def media_stream(websocket: WebSocket):
 
                     try:
                         # Run sync SDK call in thread to avoid blocking
-                        resp = await asyncio.to_thread(
-                            plivo_client.calls.transfer,
-                            call_id,
-                            aleg_url=transfer_url,
-                            aleg_method="POST",
-                        )
+                        resp = await asyncio.to_thread( 
+                            plivo_client.calls.transfer, 
+                            call_id, 
+                            aleg_url=transfer_url, 
+                            aleg_method="POST", 
+                            legs="aleg" )
                         logger.info("[PLIVO_TRANSFER] response=%s", resp)
                     except Exception as e:
                         logger.exception("[PLIVO_TRANSFER] Failed to request transfer: %s", e)
@@ -418,8 +424,12 @@ async def media_stream(websocket: WebSocket):
                         stream_id = start_data.get("streamId")
                         logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
 
-                        greeting_audio = await text_to_speech(GREETING)
-                        await send_audio_to_caller(websocket, greeting_audio)
+                        if GREETING_AUDIO_CACHE:
+                            await send_audio_to_caller(websocket, GREETING_AUDIO_CACHE)
+                        else:
+                            greeting_audio = await text_to_speech(GREETING)
+                            await send_audio_to_caller(websocket, greeting_audio)
+
                         logger.info(f"[TTS] Greeting sent to caller")
 
                         handshake_ready.set()
