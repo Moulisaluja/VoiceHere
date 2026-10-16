@@ -16,11 +16,30 @@ from stt import SarvamSTT
 from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 import importlib
+from fastapi import Request
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
-
 app = FastAPI(title="VoiceHere", version="0.1.0")
+
+from plivo import RestClient
+PLIVO_AUTH_ID = os.getenv("PLIVO_AUTH_ID")
+PLIVO_AUTH_TOKEN = os.getenv("PLIVO_AUTH_TOKEN")
+PLIVO_TRANSFER_ENDPOINT = os.getenv("PUBLIC_URL", "").rstrip("/") + "/plivo/transfer_xml"
+plivo_client = RestClient(PLIVO_AUTH_ID, PLIVO_AUTH_TOKEN)
+
+# Transfer XML endpoint (Plivo will call this during REST transfer)
+@app.post("/plivo/transfer_xml")
+async def plivo_transfer_xml(request: Request):
+    to = request.query_params.get("to", "")
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Speak>Please wait while we connect you with our support team.</Speak>
+  <Dial>
+    <Number>{to}</Number>
+  </Dial>
+</Response>"""
+    return PlainTextResponse(xml, media_type="application/xml")
 
 
 def cancel_task(task: asyncio.Task | None):
@@ -265,7 +284,6 @@ async def media_stream(websocket: WebSocket):
 
                 if should_escalate:
                     logger.info("[ESCALATE] Human assistance requested")
-
                     state["assistant_active"] = False
 
                     transfer_number = os.getenv("ESCALATE_PHONE", "").strip()
@@ -280,24 +298,23 @@ async def media_stream(websocket: WebSocket):
                         )
                         return
 
-                    logger.info("[ESCALATE] Transferring to %s", transfer_number)
+                    logger.info("[ESCALATE] Initiating REST transfer to %s", transfer_number)
 
-                    xml_response = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-    <Speak>Please wait while we connect you with our support team.</Speak>
-    <Dial>
-        <Number>{transfer_number}</Number>
-    </Dial>
-</Response>"""
-
-                    # Log exact XML sent to Plivo for debugging
-                    logger.info("[OUTGOING_XML] %s", xml_response)
+                    # Build the public transfer URL Plivo will call to get Dial XML
+                    transfer_url = f"{PLIVO_TRANSFER_ENDPOINT}?to={transfer_number}"
+                    logger.info("[PLIVO_TRANSFER_URL] %s", transfer_url)
 
                     try:
-                        await websocket.send_text(xml_response)
-                        logger.info("[ESCALATE_SENT] Dial XML sent for %s", transfer_number)
+                        # Run sync SDK call in thread to avoid blocking
+                        resp = await asyncio.to_thread(
+                            plivo_client.calls.transfer,
+                            call_id,
+                            aleg_url=transfer_url,
+                            aleg_method="POST",
+                        )
+                        logger.info("[PLIVO_TRANSFER] response=%s", resp)
                     except Exception as e:
-                        logger.exception("[ESCALATE] Failed to send Dial XML: %s", e)
+                        logger.exception("[PLIVO_TRANSFER] Failed to request transfer: %s", e)
                         await play_response_audio_if_active(
                             websocket,
                             "Unable to connect you right now. Please try again later.",
@@ -305,10 +322,8 @@ async def media_stream(websocket: WebSocket):
                         )
                         return
 
-                    # Give Plivo time to process Speak + Dial and start outbound call (tune 4-6s)
-                    await asyncio.sleep(6.0)
-
-                    # Do NOT force-close the websocket; let Plivo close it when it takes over.
+                    # Let Plivo take over; do not race by closing websocket.
+                    # Mark call inactive locally and return.
                     state["call_active"] = False
                     return                
                     
