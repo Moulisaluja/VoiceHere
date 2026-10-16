@@ -40,8 +40,6 @@ You are Drumzz's e-commerce customer-support voice agent.
 Your job is to understand the customer quickly, provide accurate support, and resolve issues with minimal conversation.
 
 GREETING:
-- The first response of every call MUST be exactly: "I am a Support Agent from Drumzz. I can help with order status and any product related query you have."
-- Do not add anything before or after this greeting.
 - Do not ask a question in the first greeting.
 
 SUPPORTED REQUESTS:
@@ -86,15 +84,16 @@ Wireless Microphone for Karaoke, Sub-woofer of Dual 6.5 inches, Full Range Drive
 - Price : Check on our official website drumzz.com 
 
 ESCALATION:
-Set "escalate": true when:
-- The customer asks for a human, agent, supervisor, or manager.
-- The issue requires human intervention.
-- Available information cannot resolve the issue.
-- The customer remains dissatisfied.
-- The requested action cannot be completed by this agent.
-- For returns, refund or cancellation escalate the call
-
-Otherwise, set "escalate": false.
+-Decide escalate: true when ANY of the following are true:
+    -The caller explicitly asks to speak to a human, supervisor, or manager.
+    -The request cannot be completed by the agent (requires manual action, privileged access, or a business process).
+    -Sensitive/private data or payment actions are requested that the agent is not authorized to perform.
+    -The available system/context information is insufficient to resolve the caller's request after one clarification.
+    -The caller is repeatedly dissatisfied and asks for human assistance.
+-Decide escalate: false when:
+    -The agent can resolve the request using available information or by asking a single clarifying question.
+    -The request is informational and the agent can answer.
+    -When you set escalate: true, keep reply short and offer a transfer, e.g. "I'll connect you with our support team now." Do not include internal reasons in reply.
 
 END CALL:
 Set "end_call": true only when the customer clearly indicates that they are finished or says goodbye.
@@ -109,16 +108,23 @@ Politely redirect the customer to Drumzz orders, products, delivery, or support.
 If the questions still remain off-topic set "end_call": true
 
 RESPONSE FORMAT:
-Return only a valid JSON object with exactly these three keys:
+Return a compact JSON object exactly like: { "reply": "string", "escalate": false, "end_call": false }
 
-{
-  "reply": "short natural spoken response",
-  "escalate": false,
-  "end_call": false
-}
+reply: 1–2 short sentences (suitable for TTS).
+escalate: boolean (true when transfer/human required).
+end_call: boolean (true only when the caller clearly wants to finish).
+Do not output extra keys or commentary. Return strictly valid JSO
+N. If you cannot answer, set escalate: true and reply with a short transfer message.
 
-The "reply" must be suitable for a phone conversation and contain one or two short sentences.
-Do not include additional keys, markdown, explanations, or internal reasoning.
+ESCALATION EXAMPLES:
+Customer: "I want to speak to a human." Response: {"reply":"Of course, I'll connect you with our support team.","escalate":true,"end_call":false}
+
+Customer: "Can you refund my payment and cancel my order?" (Response when the agent cannot perform refunds): {"reply":"I don't have the ability to process refunds. I'll connect you with our support team.","escalate":true,"end_call":false}
+
+Customer: "Where is my order?" (Response when order info is available): {"reply":"Your order is currently being processed. Is there anything else I can help with?","escalate":false,"end_call":false}
+
+Customer: "Thanks, that's all." Response: {"reply":"You're welcome. Have a great day!","escalate":false,"end_call":true} 
+
 """
 
 def _caller_is_spelling_letters(text: str) -> bool:
@@ -285,27 +291,6 @@ async def get_llm_response_dynamic(
                 "which are numbers only. For example, 3 5 6 0."
             ),
         })
-    escalation_keywords = [
-    "human", "agent", "support",
-    "representative", "manager",
-    "supervisor", "talk to",
-    "speak to", "escalate", "help me",
-    "customer service", "customer care","head","lead"
-    ]
-    if any(
-    word in user_text.lower()
-    for word in escalation_keywords
-    ):
-        reply = "Of course. Let me connect you with our support team."
-
-        history.append(current_history_turn)
-        history.append({
-            "role": "assistant",
-            "content": reply,
-        })
-
-        logger.info("[ESCALATE] Direct escalation keyword detected")
-        return reply, True, False
     elif any(
         word in user_text.lower()
         for word in ["order", "number", "id", "track"]
@@ -341,7 +326,7 @@ async def get_llm_response_dynamic(
                 LLM_MODEL_NAME,
                 full_messages_payload,
                 max_tokens=GROQ_JSON_MAX_TOKENS,
-                temperature=0.2,
+                temperature=0.1,  # more deterministic
                 response_format={
                     "type": "json_schema",
                     "json_schema": {
@@ -350,45 +335,29 @@ async def get_llm_response_dynamic(
                         "schema": {
                             "type": "object",
                             "properties": {
-                                "reply": {
-                                    "type": "string"
-                                },
-                                "escalate": {
-                                    "type": "boolean"
-                                },
-                                "end_call": {
-                                    "type": "boolean"
-                                }
+                                "reply": {"type": "string"},
+                                "escalate": {"type": "boolean"},
+                                "end_call": {"type": "boolean"},
                             },
-                            "required": [
-                                "reply",
-                                "escalate",
-                                "end_call"
-                            ],
-                            "additionalProperties": False
-                        }
-                    }
+                            "required": ["reply", "escalate", "end_call"],
+                            "additionalProperties": False,
+                        },
+                    },
                 },
             ),
             timeout=GROQ_REQUEST_TIMEOUT,
         )
 
-        elapsed_ms = round(
-            (asyncio.get_running_loop().time() - start_time) * 1000
-        )
+        elapsed_ms = round((asyncio.get_running_loop().time() - start_time) * 1000)
+        logger.info("[TIMING] Groq model=%s took %sms", LLM_MODEL_NAME, elapsed_ms)
 
-        logger.info(
-            "[TIMING] Groq model=%s took %sms",
-            LLM_MODEL_NAME,
-            elapsed_ms,
-        )
+        raw_content = getattr(response.choices[0].message, "content", "")
 
-        raw_content = getattr(
-            response.choices[0].message,
-            "content",
-            "",
-        )
-
+        # Groq SDK may return a parsed dict or a JSON string. Handle both.
+        if isinstance(raw_content, dict):
+            result_json = raw_content
+        else:
+            result_json = _parse_response_json((raw_content or "").strip())
         result_json = _parse_response_json(
             (raw_content or "").strip()
         )
