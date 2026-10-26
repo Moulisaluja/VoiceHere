@@ -133,3 +133,54 @@ async def save_transcript(
             "message": message,
         },
     )
+
+async def get_call_rows(
+    table: str,
+    call_id: str,
+) -> list[dict[str, Any]]:
+    """
+    Read rows belonging to one call from Supabase.
+
+    Returns an empty list on failure so the dashboard request
+    does not crash the Railway service.
+    """
+    if not supabase_is_configured():
+        logger.warning(
+            "[DB] Supabase is not configured; skipped read from %s",
+            table,
+        )
+        return []
+
+    params = {
+        "call_id": f"eq.{call_id}",
+        "order": "created_at.asc",
+    }
+
+    url = f"{SUPABASE_URL}/rest/v1/{table}"
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=_HTTP_TIMEOUT,
+            headers=_headers(),
+        ) as client:
+            response = await client.get(url, params=params)
+
+        if response.is_error:
+            logger.error(
+                "[DB] Supabase read failed: table=%s status=%s response=%s",
+                table,
+                response.status_code,
+                response.text[:500],
+            )
+            return []
+
+        data = response.json()
+        return data if isinstance(data, list) else []
+
+    except Exception:
+        logger.exception(
+            "[DB] Supabase read request failed: table=%s call_id=%s",
+            table,
+            call_id,
+        )
+        return []
