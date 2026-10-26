@@ -39,6 +39,7 @@ def public_url(path: str) -> str:
 PLIVO_TRANSFER_ENDPOINT = public_url("/plivo/transfer_xml")
 PLIVO_DIAL_RESULT_ENDPOINT = public_url("/plivo/dial_result")
 DIAL_TIMEOUT_SECONDS = 30
+STREAM_TIMEOUT_SECONDS = 1800  # cap a single call's stream at 30 min (Plivo default is 86400)
 DIAL_FAILED_STATUSES = {"no-answer", "busy", "failed", "timeout"}
 
 
@@ -97,7 +98,7 @@ async def plivo_transfer_xml(request: Request):
 
     return plivo_xml_response(
         f'  <Dial timeout="{DIAL_TIMEOUT_SECONDS}" action="{PLIVO_DIAL_RESULT_ENDPOINT}"'
-        f' method="POST"{caller_id_attr}>\n'
+        f' method="POST" dialMusic="real"{caller_id_attr}>\n'
         f"    <Number>{to}</Number>\n"
         f"  </Dial>"
     )
@@ -166,9 +167,10 @@ def generate_plivo_xml(server_url: str) -> str:
     websocket_url = f"wss://{server_url.replace('https://', '').replace('http://', '')}/media-stream"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Stream bidirectional="true" keepCallAlive="true" contentType="audio/x-mulaw;rate=8000">
+    <Stream bidirectional="true" keepCallAlive="true" streamTimeout="{STREAM_TIMEOUT_SECONDS}" contentType="audio/x-mulaw;rate=8000">
         {websocket_url}
     </Stream>
+    <Wait length="30"/>
 </Response>
 """.strip()
 def sanitize_phone_number(phone: str) -> str:
@@ -427,19 +429,39 @@ async def media_stream(websocket: WebSocket):
                         )
                         return
 
-                    # Let Plivo take over; do not race by closing websocket.
-                    # Mark call inactive locally and return.
+                    # Hand the call to Plivo: end our stream so the transfer XML runs.
+                    # The "connecting you" audio already finished (waited above).
+                    # This must be the last step: closing the socket makes the receive
+                    # loop's finally cancel this task, so nothing is awaited after it.
                     state["assistant_active"] = False
                     state["call_active"] = False
-                    return                
-                    
+                    try:
+                        await websocket.close()
+                    except Exception:
+                        logger.exception("[ESCALATE] Failed to close media stream after transfer")
+                    return
+
 
                 if should_end_call:
                     logger.info("[CALL_END] Caller wants to end the call.")
 
-                    await asyncio.sleep(2.5)
+                    # Let the goodbye line finish playing.
+                    speaking_timer = state.get("speaking_timer")
+                    if speaking_timer and not speaking_timer.done():
+                        await speaking_timer
+                    await asyncio.sleep(0.3)  # small buffer for network/playback jitter
+
                     state["call_active"] = False
-                    await websocket.close()
+                    # Hang up via the API: just closing the socket would make Plivo
+                    # run the <Wait> after <Stream> and leave the caller in silence.
+                    # This must be the last step: the hangup closes the socket, and the
+                    # receive loop's finally then cancels this task.
+                    try:
+                        await asyncio.to_thread(plivo_client.calls.delete, call_id)
+                        logger.info("[CALL_END] Hangup requested for %s", call_id)
+                    except Exception:
+                        logger.exception("[CALL_END] API hangup failed, closing stream instead")
+                        await websocket.close()
 
             except asyncio.CancelledError:
                 state["assistant_active"] = False
