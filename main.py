@@ -17,7 +17,11 @@ from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 import importlib
 from fastapi import Request
-from database import save_plivo_log, save_transcript
+from database import (
+    get_call_rows,
+    save_plivo_log,
+    save_transcript,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -174,7 +178,91 @@ async def startup_event():
 async def health_check():
     return {"status": "ok", "service": "voice-agent"}
 
+# for supabase logs 
 
+@app.get("/calls/{requested_call_id}")
+async def get_call_details(
+    requested_call_id: str,
+    request: Request,
+):
+    """
+    Return transcript and Plivo log data for one call.
+
+    This is consumed by the Vercel dashboard:
+    GET /api/calls/:id -> Railway /calls/:id
+    """
+
+    expected_token = os.getenv("RAILWAY_API_TOKEN", "")
+    supplied_token = request.headers.get("Authorization", "")
+
+    if expected_token:
+        expected_header = f"Bearer {expected_token}"
+
+        if supplied_token != expected_header:
+            return PlainTextResponse(
+                "Unauthorized",
+                status_code=401,
+            )
+
+    call_id = str(requested_call_id)
+
+    logger.info(
+        "[DASHBOARD] Loading persisted data for call_id=%s",
+        call_id,
+    )
+
+    transcript_rows = await get_call_rows(
+        table="transcripts",
+        call_id=call_id,
+    )
+
+    plivo_rows = await get_call_rows(
+        table="plivo_logs",
+        call_id=call_id,
+    )
+
+    transcript = [
+        {
+            "role": (
+                "agent"
+                if row.get("speaker") == "assistant"
+                else "caller"
+            ),
+            "text": row.get("message", ""),
+            "ts": row.get("created_at"),
+        }
+        for row in transcript_rows
+        if row.get("message")
+    ]
+
+    plivo_logs = [
+        {
+            "ts": row.get("created_at"),
+            "level": "INFO",
+            "msg": (
+                f"{row.get('event_type', 'event')}: "
+                f"{row.get('payload', {})}"
+            ),
+        }
+        for row in plivo_rows
+    ]
+
+    events = [
+        {
+            "ts": row.get("created_at"),
+            "name": row.get("event_type", "event"),
+            "detail": str(row.get("payload", {})),
+        }
+        for row in plivo_rows
+    ]
+
+    return {
+        "transcript": transcript,
+        "events": events,
+        "plivo_logs": plivo_logs,
+        "railway_logs": [],
+        "performance": [],
+    }
 @app.get("/", include_in_schema=False)
 async def root():
     return PlainTextResponse("VoiceHere running — use /health for full status", status_code=200)
