@@ -17,6 +17,7 @@ from tts import text_to_speech
 from llm import get_llm_response_dynamic, GREETING  # ← Imported our new dynamic function
 import importlib
 from fastapi import Request
+from database import save_plivo_log, save_transcript
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -127,6 +128,26 @@ def cancel_task(task: asyncio.Task | None):
     if task and not task.done():
         task.cancel()
 
+#for supabase logs
+def schedule_persistence(coroutine):
+    """
+    Run database persistence in the background.
+
+    Database failures must never interrupt the active voice call.
+    """
+    task = asyncio.create_task(coroutine)
+
+    def report_failure(completed_task: asyncio.Task):
+        try:
+            completed_task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("[DB] Background persistence task failed")
+
+    task.add_done_callback(report_failure)
+    return task
+
 GREETING_AUDIO_CACHE: bytes | None = None
 @app.on_event("startup")
 async def startup_event():
@@ -188,9 +209,41 @@ def sanitize_phone_number(phone: str) -> str:
 async def incoming_call(request: Request):
     if not await verify_plivo_signature(request):
         return PlainTextResponse("Forbidden", status_code=403)
-    xml_response = generate_plivo_xml(SERVER_URL)
-    return PlainTextResponse(xml_response, media_type="application/xml")
+   
+    # for supabase logs
+    
+    form = await request.form()
+    payload = {
+        str(key): str(value)
+        for key, value in form.items()
+    }
 
+    call_id = (
+        payload.get("CallUUID")
+        or payload.get("CallUuid")
+        or payload.get("call_uuid")
+    )
+
+    logger.info(
+        "[PLIVO] Incoming call received: call_id=%s",
+        call_id,
+    )
+
+    schedule_persistence(
+        save_plivo_log(
+            call_id=call_id,
+            event_type="incoming_call",
+            payload=payload,
+        )
+    )
+
+    # till here (supabase)
+    
+    xml_response = generate_plivo_xml(SERVER_URL)
+    return PlainTextResponse(
+        xml_response,
+        media_type="application/xml",
+    )
 
 
 # ============================================================================
@@ -242,7 +295,46 @@ async def play_response_audio_if_active(websocket: WebSocket, response_text: str
     state["speaking_timer"] = asyncio.create_task(_clear_speaking())
     return True
 
+# for supabase logs 
 
+@app.post("/plivo/hangup")
+async def plivo_hangup(request: Request):
+    """
+    Optional Plivo hangup callback.
+
+    Configure this URL in the Plivo application after deploying:
+    https://YOUR-RAILWAY-DOMAIN.up.railway.app/plivo/hangup
+    """
+    if not await verify_plivo_signature(request):
+        return PlainTextResponse("Forbidden", status_code=403)
+
+    form = await request.form()
+    payload = {
+        str(key): str(value)
+        for key, value in form.items()
+    }
+
+    call_id = (
+        payload.get("CallUUID")
+        or payload.get("CallUuid")
+        or payload.get("call_uuid")
+    )
+
+    logger.info(
+        "[PLIVO] Hangup callback received: call_id=%s",
+        call_id,
+    )
+
+    schedule_persistence(
+        save_plivo_log(
+            call_id=call_id,
+            event_type="hangup",
+            payload=payload,
+        )
+    )
+
+    return PlainTextResponse("OK", status_code=200)
+    
 # ============================================================================
 # WEBSOCKET: Media Stream (Audio Bidirectional)
 # ============================================================================
@@ -346,6 +438,28 @@ async def media_stream(websocket: WebSocket):
                     await get_llm_response_dynamic(
                         transcript,
                         conversation_history,
+                    )
+                )
+
+                # for supabase logs
+                
+                schedule_persistence(
+                    save_transcript(
+                        call_id=call_id,
+                        speaker="assistant",
+                        message=response_text,
+                    )
+                )
+                
+                schedule_persistence(
+                    save_plivo_log(
+                        call_id=call_id,
+                        event_type="assistant_response",
+                        payload={
+                            "message": response_text,
+                            "should_escalate": should_escalate,
+                            "should_end_call": should_end_call,
+                        },
                     )
                 )
 
@@ -509,6 +623,25 @@ async def media_stream(websocket: WebSocket):
         state["last_transcript"] = transcript
         state["last_transcript_time"] = now
 
+        # for supabase logs 
+        schedule_persistence(
+            save_transcript(
+                call_id=call_id,
+                speaker="caller",
+                message=transcript,
+            )
+        )
+        
+        schedule_persistence(
+            save_plivo_log(
+                call_id=call_id,
+                event_type="transcript_received",
+                payload={
+                    "speaker": "caller",
+                    "message": transcript,
+                },
+            )
+        )
         await handshake_ready.wait()
 
         # The partial transcript normally already interrupts the assistant.
@@ -548,7 +681,21 @@ async def media_stream(websocket: WebSocket):
                         start_data = message.get("start", message)
                         call_id = start_data.get("callId")
                         stream_id = start_data.get("streamId")
-                        logger.info(f"✓ Call started - Call ID: {call_id}, Stream ID: {stream_id}")
+
+                        # for supabase logs
+                        logger.info(
+                            "✓ Call started - Call ID: %s, Stream ID: %s",
+                            call_id,
+                            stream_id,
+                        )
+                    
+                        schedule_persistence(
+                            save_plivo_log(
+                                call_id=call_id,
+                                event_type="stream_started",
+                                payload=message,
+                            )
+                        )
 
                         if GREETING_AUDIO_CACHE:
                             await send_audio_to_caller(websocket, GREETING_AUDIO_CACHE)
@@ -574,12 +721,34 @@ async def media_stream(websocket: WebSocket):
 
                     elif event == "stop":
                         logger.info(f"✓ Call ended - Call ID: {call_id}")
+
+                        # for supabase logs 
+                        
+                        schedule_persistence(
+                            save_plivo_log(
+                                call_id=call_id,
+                                event_type="stream_stopped",
+                                payload=message,
+                            )
+                        )
                         break
 
             except WebSocketDisconnect:
                 logger.info(f"WebSocket disconnected for Call ID: {call_id}")
             finally:
                 state["call_active"] = False
+
+                # for supabase logs 
+                
+                schedule_persistence(
+                    save_plivo_log(
+                        call_id=call_id,
+                        event_type="stream_closed",
+                        payload={
+                            "stream_id": stream_id,
+                        },
+                    )
+                )
                 cancel_task(state.get("response_task"))
                 cancel_task(state.get("speaking_timer"))
 
