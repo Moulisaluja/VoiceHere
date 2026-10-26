@@ -26,7 +26,7 @@ railway variables set DEEPGRAM_API_KEY=your_value
 railway variables set GROQ_API_KEY=your_value
 railway variables set SHOPIFY_STORE=your_value
 railway variables set SHOPIFY_TOKEN=your_value
-railway variables set ESCALATION_PHONE=+91XXXXXXXXXX
+railway variables set ESCALATE_PHONE=+91XXXXXXXXXX
 ```
 Leave SERVER_URL for the next step.
 

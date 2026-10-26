@@ -23,23 +23,103 @@ logger = logging.getLogger(__name__)
 app = FastAPI(title="VoiceHere", version="0.1.0")
 
 from plivo import RestClient
+from plivo.utils import validate_v3_signature
 PLIVO_AUTH_ID = os.getenv("PLIVO_AUTH_ID")
 PLIVO_AUTH_TOKEN = os.getenv("PLIVO_AUTH_TOKEN")
-PLIVO_TRANSFER_ENDPOINT = (os.getenv("PUBLIC_URL") or SERVER_URL).rstrip("/") + "/plivo/transfer_xml"
 plivo_client = RestClient(PLIVO_AUTH_ID, PLIVO_AUTH_TOKEN)
+
+
+def public_url(path: str) -> str:
+    """Public https:// URL for a path. Railway's proxy may report http, so force https."""
+    base = (os.getenv("PUBLIC_URL") or SERVER_URL).strip().rstrip("/")
+    host = base.replace("https://", "").replace("http://", "")
+    return f"https://{host}{path}"
+
+
+PLIVO_TRANSFER_ENDPOINT = public_url("/plivo/transfer_xml")
+PLIVO_DIAL_RESULT_ENDPOINT = public_url("/plivo/dial_result")
+DIAL_TIMEOUT_SECONDS = 30
+DIAL_FAILED_STATUSES = {"no-answer", "busy", "failed", "timeout"}
+
+
+async def verify_plivo_signature(request: Request) -> bool:
+    """Validate X-Plivo-Signature-V3 against the public URL Plivo called."""
+    signature = request.headers.get("X-Plivo-Signature-V3", "")
+    nonce = request.headers.get("X-Plivo-Signature-V3-Nonce", "")
+    if not signature or not nonce or not PLIVO_AUTH_TOKEN:
+        logger.warning("[PLIVO_SIG] Missing signature headers on %s", request.url.path)
+        return False
+
+    url = public_url(request.url.path)
+    if request.url.query:
+        url += "?" + request.url.query
+
+    params = {}
+    if request.method == "POST":
+        form = await request.form()
+        params = {key: str(value) for key, value in form.items()}
+
+    try:
+        valid = validate_v3_signature(
+            request.method.upper(), url, nonce, PLIVO_AUTH_TOKEN, signature, params
+        )
+    except Exception:
+        logger.exception("[PLIVO_SIG] Signature validation error on %s", request.url.path)
+        return False
+
+    if not valid:
+        logger.warning("[PLIVO_SIG] Invalid signature on %s (url=%s)", request.url.path, url)
+    return valid
+
+
+def plivo_xml_response(body: str, status_code: int = 200) -> PlainTextResponse:
+    xml = f'<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n{body}\n</Response>'
+    return PlainTextResponse(xml, status_code=status_code, media_type="application/xml")
+
 
 # Transfer XML endpoint (Plivo will call this during REST transfer)
 @app.post("/plivo/transfer_xml")
 async def plivo_transfer_xml(request: Request):
-    to = request.query_params.get("to", "")
-    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Speak>Please wait while we connect you with our support team.</Speak>
-  <Dial>
-    <Number>{to}</Number>
-  </Dial>
-</Response>"""
-    return PlainTextResponse(xml, media_type="application/xml")
+    if not await verify_plivo_signature(request):
+        return PlainTextResponse("Forbidden", status_code=403)
+
+    to = sanitize_phone_number(os.getenv("ESCALATE_PHONE", ""))
+    if not to:
+        logger.warning("[ESCALATE] ESCALATE_PHONE not configured or invalid")
+        return plivo_xml_response(
+            "  <Speak>Sorry, we could not connect you right now. Please try again later.</Speak>\n"
+            "  <Hangup/>"
+        )
+
+    # Optional caller ID; which numbers Plivo accepts here is undocumented, so test it.
+    caller_id = sanitize_phone_number(os.getenv("ESCALATE_CALLER_ID", ""))
+    caller_id_attr = f' callerId="{caller_id}"' if caller_id else ""
+
+    return plivo_xml_response(
+        f'  <Dial timeout="{DIAL_TIMEOUT_SECONDS}" action="{PLIVO_DIAL_RESULT_ENDPOINT}"'
+        f' method="POST"{caller_id_attr}>\n'
+        f"    <Number>{to}</Number>\n"
+        f"  </Dial>"
+    )
+
+
+# Dial action endpoint (Plivo calls this when the transferred <Dial> ends)
+@app.post("/plivo/dial_result")
+async def plivo_dial_result(request: Request):
+    if not await verify_plivo_signature(request):
+        return PlainTextResponse("Forbidden", status_code=403)
+
+    form = await request.form()
+    dial_status = str(form.get("DialStatus", "")).lower()
+    logger.info("[DIAL_RESULT] DialStatus=%s", dial_status)
+
+    if dial_status in DIAL_FAILED_STATUSES:
+        return plivo_xml_response(
+            "  <Speak>Sorry, our support team is not available right now. "
+            "Please call back later.</Speak>\n"
+            "  <Hangup/>"
+        )
+    return plivo_xml_response("  <Hangup/>")
 
 
 def cancel_task(task: asyncio.Task | None):
@@ -103,7 +183,9 @@ def sanitize_phone_number(phone: str) -> str:
     return sanitized
     
 @app.post("/incoming-call")
-async def incoming_call():
+async def incoming_call(request: Request):
+    if not await verify_plivo_signature(request):
+        return PlainTextResponse("Forbidden", status_code=403)
     xml_response = generate_plivo_xml(SERVER_URL)
     return PlainTextResponse(xml_response, media_type="application/xml")
 
@@ -180,6 +262,7 @@ async def media_stream(websocket: WebSocket):
         "call_active": True,
         "last_transcript": None,
         "last_transcript_time": None,
+        "escalating": False,
     }
     def interrupt_assistant():
         """
@@ -188,6 +271,8 @@ async def media_stream(websocket: WebSocket):
         Do not await the old response task here. Cancelling and waiting
         increases latency before the caller's next response starts.
         """
+        if state.get("escalating"):
+            return  # never cancel a pending transfer
         state["assistant_active"] = False
         state["is_speaking"] = False
 
@@ -235,6 +320,9 @@ async def media_stream(websocket: WebSocket):
         """
         logger.info("[VAD] Caller started speaking")
 
+        if state.get("escalating"):
+            return
+
         response_task = state.get("response_task")
 
         if (
@@ -272,6 +360,10 @@ async def media_stream(websocket: WebSocket):
                 # llm.py already updates conversation_history.
                 # Do not append the same messages here.
 
+                if should_escalate:
+                    # Set before playback so barge-in/transcripts can't drop the transfer.
+                    state["escalating"] = True
+
                 tts_start = time.perf_counter()
                 state["assistant_active"] = True
                 played = await play_response_audio_if_active(
@@ -285,18 +377,24 @@ async def media_stream(websocket: WebSocket):
                     round((time.perf_counter() - tts_start) * 1000),
                 )
 
-                if not played:
+                if not played and not (should_escalate and state.get("call_active")):
                     return
 
                 if should_escalate:
                     logger.info("[ESCALATE] Human assistance requested")
-                    state["assistant_active"] = False
 
-                    transfer_number = os.getenv("ESCALATE_PHONE", "").strip()
-                    transfer_number = sanitize_phone_number(transfer_number)
+                    # Audio is only *sent* at this point; wait for it to finish
+                    # playing so the transfer doesn't cut off the handoff line.
+                    speaking_timer = state.get("speaking_timer")
+                    if played and speaking_timer and not speaking_timer.done():
+                        await speaking_timer
+                    await asyncio.sleep(0.3)  # small buffer for network/playback jitter
+
+                    transfer_number = sanitize_phone_number(os.getenv("ESCALATE_PHONE", ""))
 
                     if not transfer_number:
                         logger.warning("[ESCALATE] ESCALATE_PHONE not configured or invalid")
+                        state["escalating"] = False
                         await play_response_audio_if_active(
                             websocket,
                             "Sorry, transfer is not configured right now. Our support team will contact you.",
@@ -306,21 +404,22 @@ async def media_stream(websocket: WebSocket):
 
                     logger.info("[ESCALATE] Initiating REST transfer to %s", transfer_number)
 
-                    # Build the public transfer URL Plivo will call to get Dial XML
-                    transfer_url = f"{PLIVO_TRANSFER_ENDPOINT}?to={transfer_number}"
+                    # The number is read server-side by /plivo/transfer_xml, not passed in the URL.
+                    transfer_url = PLIVO_TRANSFER_ENDPOINT
                     logger.info("[PLIVO_TRANSFER_URL] %s", transfer_url)
 
                     try:
                         # Run sync SDK call in thread to avoid blocking
-                        resp = await asyncio.to_thread( 
-                            plivo_client.calls.transfer, 
-                            call_id, 
-                            aleg_url=transfer_url, 
-                            aleg_method="POST", 
+                        resp = await asyncio.to_thread(
+                            plivo_client.calls.transfer,
+                            call_id,
+                            aleg_url=transfer_url,
+                            aleg_method="POST",
                             legs="aleg" )
                         logger.info("[PLIVO_TRANSFER] response=%s", resp)
                     except Exception as e:
                         logger.exception("[PLIVO_TRANSFER] Failed to request transfer: %s", e)
+                        state["escalating"] = False
                         await play_response_audio_if_active(
                             websocket,
                             "Unable to connect you right now. Please try again later.",
@@ -330,6 +429,7 @@ async def media_stream(websocket: WebSocket):
 
                     # Let Plivo take over; do not race by closing websocket.
                     # Mark call inactive locally and return.
+                    state["assistant_active"] = False
                     state["call_active"] = False
                     return                
                     
@@ -364,6 +464,10 @@ async def media_stream(websocket: WebSocket):
             
     async def on_transcript(transcript: str):
         if not transcript or not transcript.strip():
+            return
+
+        if state.get("escalating"):
+            logger.info("[ESCALATE] Ignoring transcript during transfer: %s", transcript)
             return
 
         transcript = transcript.strip()

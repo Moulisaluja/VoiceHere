@@ -17,7 +17,7 @@ REQUIRED_VARS = [
     "DEEPGRAM_API_KEY",
     "GROQ_API_KEY",
     "SERVER_URL",
-    "ESCALATION_PHONE",
+    "ESCALATE_PHONE",
 ]
 
 # Optional — app starts without these but related features won't work
@@ -63,7 +63,7 @@ PLIVO_AUTH_TOKEN: str = _CONFIG["PLIVO_AUTH_TOKEN"]
 DEEPGRAM_API_KEY: str = _CONFIG["DEEPGRAM_API_KEY"]
 GROQ_API_KEY: str = _CONFIG["GROQ_API_KEY"]
 SERVER_URL: str = _CONFIG["SERVER_URL"].rstrip("/")  # strip trailing slash
-ESCALATION_PHONE: str = _CONFIG["ESCALATION_PHONE"]
+ESCALATE_PHONE: str = _CONFIG["ESCALATE_PHONE"]
 
 # Optional constants (may be None)
 SHOPIFY_STORE: str | None = _CONFIG["SHOPIFY_STORE"]
