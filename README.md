@@ -2,7 +2,7 @@
 
 VoiceHere is a real-time AI voice support agent for e-commerce businesses. It answers incoming phone calls, understands a caller's speech, retrieves live order and product information, speaks natural responses, handles interruptions, and escalates eligible requests to a human support team.
 
-Built for Indian customer support conversations, the agent can respond naturally in English, Hindi, or Hinglish and is currently tailored for the Drumzz / ECKOWOODS product experience.
+Built for Indian customer support conversations, the agent can respond naturally in English, Hindi, or Hinglish.
 
 ## What VoiceHere does
 
